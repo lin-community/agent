@@ -1,0 +1,399 @@
+//! Tool registry with precompiled `json_schema` validation, lock-free callbacks (P8),
+//! and `McpToolBridge` for consuming MCP `tools/list` / `tools/call` endpoints.
+
+import json_schema
+import llm
+import mcp
+import std.json
+import std.strings
+
+/// Specification describing one registered tool.
+pub struct ToolSpec {
+	pub name: String
+	pub description: String
+	pub schemaJson: String
+	pub riskLevel: I64 = 0
+}
+
+/// Callback executed when a validated tool call is dispatched.
+pub type ToolFn = (String) -> String ! AgentError
+
+/// Resource budgets enforced by `ToolRegistry`.
+pub struct ToolLimits {
+	pub maxTools: I64 = 256
+	pub maxArgsBytes: I64 = 65536
+	pub maxOutputBytes: I64 = 16384
+}
+
+struct ToolEntry {
+	spec: ToolSpec
+	compiled: json_schema.CompiledSchema
+	fn: ToolFn
+}
+
+struct ToolRegistryState {
+	limits: ToolLimits
+	entries: List[ToolEntry]
+	nameToIdx: Map[String, I64]
+}
+
+/// Concurrency-safe tool registry that precompiles JSON Schemas on registration
+/// and invokes user tool callbacks strictly outside the internal lock (P8).
+pub struct ToolRegistry {
+	state: ^ToolRegistryState
+	lock: Channel[Bool]
+}
+
+fun FormatSchemaErrors(res: json_schema.ValidationResult) -> String {
+	let sb = StringBuilder.New()
+	let errs = res.errors
+	let cap = if errs.Len() > 3 { 3 } else { errs.Len() }
+	var i: I64 = 0
+	for i < cap {
+		if i > 0 {
+			sb.Append("; ")
+		}
+		let e = errs[i]
+		let path = if e.instancePath.Len() == 0 { "/" } else { e.instancePath }
+		sb.Append(path)
+		sb.Append(": ")
+		sb.Append(e.keyword)
+		if e.message.Len() > 0 {
+			sb.Append(" (")
+			sb.Append(e.message)
+			sb.Append(")")
+		}
+		i += 1
+	}
+	if errs.Len() == 0 { return "arguments do not match schema" }
+	sb.Build()
+}
+
+def ToolRegistry {
+	/// Creates an empty `ToolRegistry` with default limits.
+	pub fun New() -> ToolRegistry {
+		let st = box ToolRegistryState{ limits: ToolLimits{}; entries: []; nameToIdx: [:] }
+		ToolRegistry{ state: st; lock: NewAgentLock() }
+	}
+
+	/// Creates an empty `ToolRegistry` with custom limits.
+	pub fun NewWithLimits(limits: ToolLimits) -> ToolRegistry ! AgentError {
+		if limits.maxTools <= 0 || limits.maxArgsBytes <= 0 || limits.maxOutputBytes <= 0 {
+			return .Err(AgentError.New(.LimitExceeded, "tool limits must be positive"))
+		}
+		let st = box ToolRegistryState{ limits: limits; entries: []; nameToIdx: [:] }
+		.Ok(ToolRegistry{ state: st; lock: NewAgentLock() })
+	}
+
+	/// Registers a tool and precompiles its JSON Schema before inserting.
+	pub fun Register(self, spec: ToolSpec, fn: ToolFn) -> Unit ! AgentError {
+		if !IsValidAgentName(spec.name) {
+			return .Err(AgentError.New(.ToolArgsInvalid, "tool name must be 1..128 chars of [A-Za-z0-9_.-]"))
+		}
+		if spec.riskLevel < 0 {
+			return .Err(AgentError.New(.ToolArgsInvalid, "riskLevel must be >= 0"))
+		}
+		let schemaText = if spec.schemaJson.Trim().Len() == 0 { "{\"type\":\"object\"}" } else { spec.schemaJson }
+		let compiled = match json_schema.Compile(schemaText) {
+			.Ok(c) => c
+			.Err(e) => return .Err(AgentError.WithDetail(.ToolArgsInvalid, "invalid schema for tool '" + spec.name + "'", e.ToString()))
+		}
+		let normalizedSpec = ToolSpec{
+			name: spec.name
+			description: spec.description
+			schemaJson: schemaText
+			riskLevel: spec.riskLevel
+		}
+		LockAgent(self.lock)
+		let st = self.state
+		if (*st).nameToIdx.Has(normalizedSpec.name) {
+			UnlockAgent(self.lock)
+			return .Err(AgentError.New(.ToolArgsInvalid, "duplicate tool name: " + normalizedSpec.name))
+		}
+		if (*st).entries.Len() >= (*st).limits.maxTools {
+			UnlockAgent(self.lock)
+			return .Err(AgentError.New(.LimitExceeded, "maxTools exceeded"))
+		}
+		let idx = (*st).entries.Len()
+		(*st).entries.Push(ToolEntry{ spec: normalizedSpec; compiled: compiled; fn: fn })
+		(*st).nameToIdx.Set(normalizedSpec.name, idx)
+		UnlockAgent(self.lock)
+		.Ok(.())
+	}
+
+	/// Returns `true` when a tool named `name` is registered.
+	pub fun Has(self, name: String) -> Bool {
+		LockAgent(self.lock)
+		let ok = (*self.state).nameToIdx.Has(name)
+		UnlockAgent(self.lock)
+		ok
+	}
+
+	/// Returns a copy of the `ToolSpec` for `name`, if registered.
+	pub fun GetSpec(self, name: String) -> ?ToolSpec {
+		LockAgent(self.lock)
+		let st = self.state
+		let res: ?ToolSpec = match (*st).nameToIdx.Get(name) {
+			.Some(idx) => .Some((*st).entries[idx].spec)
+			.None => .None
+		}
+		UnlockAgent(self.lock)
+		res
+	}
+
+	/// Returns the number of registered tools.
+	pub fun Len(self) -> I64 {
+		LockAgent(self.lock)
+		let n = (*self.state).entries.Len()
+		UnlockAgent(self.lock)
+		n
+	}
+
+	/// Returns a snapshot list of registered tool names.
+	pub fun Names(self) -> List[String] {
+		LockAgent(self.lock)
+		let entries = (*self.state).entries
+		let out = List[String].WithCapacity(entries.Len())
+		var i: I64 = 0
+		for i < entries.Len() {
+			out.Push(entries[i].spec.name)
+			i += 1
+		}
+		UnlockAgent(self.lock)
+		out
+	}
+
+	/// Validates `argsJson` against the precompiled schema and invokes the tool callback.
+	///
+	/// Per P8, the internal lock is released before JSON validation and before executing
+	/// the callback, preventing head-of-line blocking and reentrant deadlocks.
+	pub fun Call(self, name: String, argsJson: String) -> String ! AgentError {
+		LockAgent(self.lock)
+		let st = self.state
+		let maxArgsBytes = (*st).limits.maxArgsBytes
+		let maxOutputBytes = (*st).limits.maxOutputBytes
+		let foundIdx: I64 = match (*st).nameToIdx.Get(name) {
+			.Some(idx) => idx
+			.None => -1
+		}
+		if foundIdx < 0 {
+			UnlockAgent(self.lock)
+			return .Err(AgentError.New(.ToolNotFound, "unknown tool: " + name))
+		}
+		let entry = (*st).entries[foundIdx]
+		UnlockAgent(self.lock)
+
+		if argsJson.Len() > maxArgsBytes {
+			return .Err(AgentError.New(.LimitExceeded, "tool arguments exceed maxArgsBytes"))
+		}
+		let effectiveArgs = if argsJson.Trim().Len() == 0 { "{}" } else { argsJson }
+		let validation = match json_schema.ValidateJson(entry.compiled, effectiveArgs) {
+			.Ok(r) => r
+			.Err(e) => {
+				return .Err(AgentError.WithDetail(.ToolArgsInvalid, "invalid JSON arguments for tool '" + name + "'", e.ToString()))
+			}
+		}
+		if !validation.valid {
+			return .Err(AgentError.WithDetail(.ToolArgsInvalid, "arguments rejected for tool '" + name + "'", FormatSchemaErrors(validation)))
+		}
+		let fn = entry.fn
+		let recovered = recover { fn(effectiveArgs) }
+		let output = match recovered {
+			.Ok(inner) => match inner {
+				.Ok(text) => text
+				.Err(e) => return .Err(e)
+			}
+			.Err(panicMsg) => return .Err(AgentError.WithDetail(.Provider, "tool handler panicked: " + name, panicMsg))
+		}
+		.Ok(ClipUtf8Bytes(output, maxOutputBytes))
+	}
+
+	/// Exports all registered tools as `llm.ToolDef` definitions for chat requests.
+	pub fun ToLlmTools(self) -> List[llm.ToolDef] {
+		LockAgent(self.lock)
+		let entries = (*self.state).entries
+		let out = List[llm.ToolDef].WithCapacity(entries.Len())
+		var i: I64 = 0
+		for i < entries.Len() {
+			let spec = entries[i].spec
+			out.Push(llm.ToolDef.Function(spec.name, spec.description, spec.schemaJson))
+			i += 1
+		}
+		UnlockAgent(self.lock)
+		out
+	}
+}
+
+/// Bridge converting MCP `tools/list` and `tools/call` messages into `ToolRegistry` entries.
+pub struct McpToolBridge {
+	pub client: mcp.McpClient
+	pub maxTools: I64 = 128
+}
+
+fun ExtractToolsArray(root: json.JsonValue) -> List[json.JsonValue] ! AgentError {
+	match root {
+		.Obj(m) => {
+			if let .Some(resVal) = m.Get("result") {
+				match resVal {
+					.Obj(rm) => {
+						if let .Some(.Arr(arr)) = rm.Get("tools") {
+							return .Ok(arr)
+						}
+					}
+					_ => {}
+				}
+			}
+			if let .Some(.Arr(arr)) = m.Get("tools") {
+				return .Ok(arr)
+			}
+			.Err(AgentError.New(.ToolArgsInvalid, "MCP tools/list payload missing 'tools' array"))
+		}
+		_ => .Err(AgentError.New(.ToolArgsInvalid, "MCP tools/list payload must be a JSON object"))
+	}
+}
+
+def McpToolBridge {
+	/// Creates an `McpToolBridge` wrapping a sans-IO `mcp.McpClient`.
+	pub fun New(client: mcp.McpClient) -> McpToolBridge {
+		McpToolBridge{ client: client; maxTools: 128 }
+	}
+
+	/// Builds a JSON-RPC `tools/list` request via `mcp.McpClient`.
+	pub fun ListToolsRequest(self) -> String ! AgentError {
+		match self.client.ListToolsRequest() {
+			.Ok(s) => .Ok(s)
+			.Err(e) => .Err(AgentError.WithDetail(.Provider, "MCP ListToolsRequest failed", e.ToString()))
+		}
+	}
+
+	/// Parses a JSON-RPC `tools/list` response (or `{"tools":[...]}`) into `ToolSpec` items.
+	pub fun ParseToolsList(rawResponse: String) -> List[ToolSpec] ! AgentError {
+		let root = match json.Parse(rawResponse) {
+			.Ok(v) => v
+			.Err(e) => return .Err(AgentError.WithDetail(.ToolArgsInvalid, "invalid MCP tools/list JSON", e.ToString()))
+		}
+		let arr = try ExtractToolsArray(root)
+		let specs = List[ToolSpec].WithCapacity(arr.Len())
+		var i: I64 = 0
+		for i < arr.Len() {
+			match arr[i] {
+				.Obj(tm) => {
+					let name = match tm.Get("name") {
+						.Some(.Str(s)) => s
+						_ => return .Err(AgentError.New(.ToolArgsInvalid, "MCP tool missing string 'name'"))
+					}
+					let desc = match tm.Get("description") {
+						.Some(.Str(s)) => s
+						_ => ""
+					}
+					let schemaJson = match tm.Get("inputSchema") {
+						.Some(sv) => sv.Stringify()
+						.None => "{\"type\":\"object\"}"
+					}
+					specs.Push(ToolSpec{
+						name: name
+						description: desc
+						schemaJson: schemaJson
+						riskLevel: 0
+					})
+				}
+				_ => return .Err(AgentError.New(.ToolArgsInvalid, "MCP tool entry must be an object"))
+			}
+			i += 1
+		}
+		.Ok(specs)
+	}
+
+	/// Builds a JSON-RPC `tools/call` request from a tool name and JSON arguments string.
+	pub fun BuildCallToolRequest(self, name: String, argsJson: String) -> String ! AgentError {
+		let effective = if argsJson.Trim().Len() == 0 { "{}" } else { argsJson }
+		let argsVal = match json.Parse(effective) {
+			.Ok(v) => v
+			.Err(e) => return .Err(AgentError.WithDetail(.ToolArgsInvalid, "invalid MCP tool call arguments", e.ToString()))
+		}
+		match self.client.CallToolRequest(name, argsVal) {
+			.Ok(msg) => .Ok(msg)
+			.Err(e) => .Err(AgentError.WithDetail(.Provider, "MCP CallToolRequest failed", e.ToString()))
+		}
+	}
+
+	/// Feeds a raw JSON-RPC `tools/call` response into `mcp.McpClient` and extracts text content.
+	pub fun ExtractToolResultText(self, rawResponse: String) -> String ! AgentError {
+		let outcome = match self.client.HandleMessage(rawResponse) {
+			.Ok(o) => o
+			.Err(e) => return .Err(AgentError.WithDetail(.Provider, "MCP HandleMessage failed", e.ToString()))
+		}
+		if outcome.responses.Len() == 0 {
+			return .Err(AgentError.New(.Provider, "MCP response did not match any pending request"))
+		}
+		let resp = outcome.responses[0]
+		match resp.error {
+			.Some(err) => {
+				return .Err(AgentError.WithDetail(.Provider, "MCP tool call failed: " + err.message, err.code.ToString()))
+			}
+			.None => {}
+		}
+		let resultVal = match resp.result {
+			.Some(v) => v
+			.None => return .Ok("")
+		}
+		match resultVal {
+			.Obj(rm) => {
+				let isErr = match rm.Get("isError") {
+					.Some(.Bool(b)) => b
+					_ => false
+				}
+				let sb = StringBuilder.New()
+				if let .Some(.Arr(blocks)) = rm.Get("content") {
+					var i: I64 = 0
+					for i < blocks.Len() {
+						match blocks[i] {
+							.Obj(bm) => {
+								if let .Some(.Str(text)) = bm.Get("text") {
+									if sb.Len() > 0 {
+										sb.Append("\n")
+									}
+									sb.Append(text)
+								}
+							}
+							_ => {}
+						}
+						i += 1
+					}
+				}
+				let text = sb.Build()
+				if isErr {
+					return .Err(AgentError.New(.Provider, "MCP tool returned error: " + text))
+				}
+				.Ok(text)
+			}
+			_ => .Ok(resultVal.Stringify())
+		}
+	}
+
+	/// Registers parsed `ToolSpec` items into `registry` using a caller-provided invoker.
+	pub fun RegisterSpecs(self, registry: ToolRegistry, specs: List[ToolSpec], invoker: (String, String) -> String ! AgentError) -> I64 ! AgentError {
+		if specs.Len() > self.maxTools {
+			return .Err(AgentError.New(.LimitExceeded, "MCP tool count exceeds bridge maxTools"))
+		}
+		var i: I64 = 0
+		for i < specs.Len() {
+			let spec = specs[i]
+			let toolName = spec.name
+			try registry.Register(spec, (argsJson: String) => invoker(toolName, argsJson))
+			i += 1
+		}
+		.Ok(specs.Len())
+	}
+
+	/// Registers tools from a raw MCP `tools/list` response and routes calls via `transport`.
+	pub fun RegisterWithTransport(self, registry: ToolRegistry, rawToolsListResponse: String, transport: (String) -> String ! AgentError) -> I64 ! AgentError {
+		let specs = try McpToolBridge.ParseToolsList(rawToolsListResponse)
+		let bridge = self
+		self.RegisterSpecs(registry, specs, (name: String, argsJson: String) => {
+			let req = try bridge.BuildCallToolRequest(name, argsJson)
+			let rawResp = try transport(req)
+			bridge.ExtractToolResultText(rawResp)
+		})
+	}
+}

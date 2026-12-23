@@ -1,0 +1,165 @@
+//! Fail-closed `PolicyGuard` backed by precompiled `expr` bytecode rules.
+//!
+//! Rules are compiled once via `expr.Compile` (zero dynamic `eval`, zero IO)
+//! and evaluated read-only against a structured environment before and/or after
+//! every tool call.
+
+import expr
+import std.json
+
+/// Resource budgets for `PolicyGuard`.
+pub struct PolicyLimits {
+	pub maxRules: I64 = 128
+	pub maxExprBytes: I64 = 4096
+}
+
+struct CompiledRule {
+	name: String
+	program: expr.Program
+}
+
+/// Precompiled allow/deny rule set evaluated before and after tool execution.
+///
+/// After rules are added during setup, `Check` and `CheckOutput` are read-only
+/// and lock-free across concurrent coroutines.
+pub struct PolicyGuard {
+	limits: PolicyLimits
+	preDenyRules: List[CompiledRule]
+	postDenyRules: List[CompiledRule]
+}
+
+fun CompileDenyRule(name: String, exprStr: String, limits: PolicyLimits, existing: I64) -> CompiledRule ! AgentError {
+	if name.Len() == 0 {
+		return .Err(AgentError.New(.LimitExceeded, "policy rule name must not be empty"))
+	}
+	if exprStr.Len() == 0 {
+		return .Err(AgentError.New(.LimitExceeded, "policy rule expression must not be empty"))
+	}
+	if existing >= limits.maxRules {
+		return .Err(AgentError.New(.LimitExceeded, "policy rule count exceeds maxRules"))
+	}
+	if exprStr.Len() > limits.maxExprBytes {
+		return .Err(AgentError.New(.LimitExceeded, "policy expression exceeds maxExprBytes"))
+	}
+	let program = match expr.Compile(exprStr) {
+		.Ok(p) => p
+		.Err(e) => return .Err(AgentError.WithDetail(.ToolDenied, "invalid policy rule '" + name + "'", e.ToString()))
+	}
+	.Ok(CompiledRule{ name: name; program: program })
+}
+
+fun BuildPreEnv(toolName: String, argsJson: String, riskLevel: I64) -> expr.Env ! AgentError {
+	let env: expr.Env = [:]
+	env.Set("toolName", expr.ExprValue.Str(toolName))
+	env.Set("argsJson", expr.ExprValue.Str(argsJson))
+	env.Set("riskLevel", expr.ExprValue.Int(riskLevel))
+	if argsJson.Trim().Len() > 0 {
+		match json.Parse(argsJson) {
+			.Ok(jv) => {
+				let ev = try JsonToExprValue(jv, 0)
+				env.Set("args", ev)
+			}
+			.Err(_) => {
+				let emptyObj: Map[String, expr.ExprValue] = [:]
+				env.Set("args", expr.ExprValue.Obj(emptyObj))
+			}
+		}
+	} else {
+		let emptyObj: Map[String, expr.ExprValue] = [:]
+		env.Set("args", expr.ExprValue.Obj(emptyObj))
+	}
+	.Ok(env)
+}
+
+fun BuildPostEnv(toolName: String, output: String, riskLevel: I64) -> expr.Env {
+	let env: expr.Env = [:]
+	env.Set("toolName", expr.ExprValue.Str(toolName))
+	env.Set("output", expr.ExprValue.Str(output))
+	env.Set("outputLen", expr.ExprValue.Int(output.Len()))
+	env.Set("riskLevel", expr.ExprValue.Int(riskLevel))
+	env
+}
+
+fun EvalRuleList(rules: List[CompiledRule], env: expr.Env, phase: String) -> Unit ! AgentError {
+	var i: I64 = 0
+	for i < rules.Len() {
+		let rule = rules[i]
+		let val = match rule.program.Eval(env) {
+			.Ok(v) => v
+			.Err(e) => {
+				return .Err(AgentError.WithDetail(.ToolDenied, "policy rule '" + rule.name + "' failed during " + phase + " check", e.ToString()))
+			}
+		}
+		match val {
+			.Bool(denied) => {
+				if denied {
+					return .Err(AgentError.New(.ToolDenied, "tool call denied by " + phase + " policy rule '" + rule.name + "'"))
+				}
+			}
+			_ => {
+				return .Err(AgentError.New(.ToolDenied, "policy rule '" + rule.name + "' must return Bool"))
+			}
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+def PolicyGuard {
+	/// Creates an empty `PolicyGuard` with default limits.
+	pub fun New() -> PolicyGuard {
+		PolicyGuard{ limits: PolicyLimits{}; preDenyRules: []; postDenyRules: [] }
+	}
+
+	/// Creates an empty `PolicyGuard` with custom limits.
+	pub fun NewWithLimits(limits: PolicyLimits) -> PolicyGuard ! AgentError {
+		if limits.maxRules <= 0 || limits.maxExprBytes <= 0 {
+			return .Err(AgentError.New(.LimitExceeded, "policy limits must be positive"))
+		}
+		.Ok(PolicyGuard{ limits: limits; preDenyRules: []; postDenyRules: [] })
+	}
+
+	/// Compiles and registers a pre-call deny rule.
+	///
+	/// Environment bindings: `toolName` (Str), `argsJson` (Str), `riskLevel` (Int),
+	/// and `args` (parsed JSON value or empty object). Returning `true` denies the call.
+	pub fun AddDenyRule(var self, name: String, exprStr: String) -> Unit ! AgentError {
+		let rule = try CompileDenyRule(name, exprStr, self.limits, self.preDenyRules.Len())
+		self.preDenyRules.Push(rule)
+		.Ok(.())
+	}
+
+	/// Compiles and registers a post-call deny rule evaluated against tool output.
+	///
+	/// Environment bindings: `toolName` (Str), `output` (Str), `outputLen` (Int),
+	/// and `riskLevel` (Int). Returning `true` blocks the output.
+	pub fun AddPostDenyRule(var self, name: String, exprStr: String) -> Unit ! AgentError {
+		let rule = try CompileDenyRule(name, exprStr, self.limits, self.postDenyRules.Len())
+		self.postDenyRules.Push(rule)
+		.Ok(.())
+	}
+
+	/// Evaluates all pre-call deny rules (fail-closed on rule evaluation error).
+	pub fun Check(self, toolName: String, argsJson: String, riskLevel: I64) -> Unit ! AgentError {
+		if self.preDenyRules.Len() == 0 { return .Ok(.()) }
+		let env = try BuildPreEnv(toolName, argsJson, riskLevel)
+		EvalRuleList(self.preDenyRules, env, "pre")
+	}
+
+	/// Evaluates all post-call deny rules against tool output (fail-closed).
+	pub fun CheckOutput(self, toolName: String, output: String, riskLevel: I64) -> Unit ! AgentError {
+		if self.postDenyRules.Len() == 0 { return .Ok(.()) }
+		let env = BuildPostEnv(toolName, output, riskLevel)
+		EvalRuleList(self.postDenyRules, env, "post")
+	}
+
+	/// Returns the number of registered pre-call deny rules.
+	pub fun RuleCount(self) -> I64 {
+		self.preDenyRules.Len()
+	}
+
+	/// Returns the number of registered post-call deny rules.
+	pub fun PostRuleCount(self) -> I64 {
+		self.postDenyRules.Len()
+	}
+}

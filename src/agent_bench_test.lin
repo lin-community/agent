@@ -1,0 +1,142 @@
+@file:When(BuildTarget.IS_TEST)
+
+import llm
+import std.testing
+
+fun BenchVec(dim: I64, seed: I64) -> List[F32] {
+	let v = List[F32].WithCapacity(dim)
+	var i: I64 = 0
+	for i < dim {
+		let val = ((seed * 37 + i * 13) % 100 + 1) as F32 / 100.0 as F32
+		v.Push(val)
+		i += 1
+	}
+	v
+}
+
+@Bench
+fun BenchToolValidateAndCall(b: ^testing.Bench) {
+	let tools = ToolRegistry.New()
+	match tools.Register(ToolSpec{
+		name: "calc"
+		description: "Adds two numbers"
+		schemaJson: "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"additionalProperties\":false}"
+	}, (argsJson: String) => .Ok("{\"ok\":" + argsJson.Len().ToString() + "}")) {
+		.Ok(_) => {}
+		.Err(e) => panic ("bench tool register failed: " + e.ToString())
+	}
+	let payloads: List[String] = ["{\"a\":1,\"b\":2}", "{\"a\":42,\"b\":99}", "{\"a\":-5,\"b\":10}", "{\"a\":1000,\"b\":2000}"]
+	let counter: List[I64] = [0]
+	b.Iter(() => {
+		let idx = counter[0] % payloads.Len()
+		match tools.Call("calc", payloads[idx]) {
+			.Ok(s) => b.Keep(s.Len())
+			.Err(_) => b.Keep(-1)
+		}
+		counter.Set(0, counter[0] + 1)
+	})
+	b.Keep(counter[0])
+}
+
+@Bench
+fun BenchPolicyGuardEval(b: ^testing.Bench) {
+	var guard = PolicyGuard.New()
+	match guard.AddDenyRule("no_shell", "toolName == \"shell\" || riskLevel >= 3") {
+		.Ok(_) => {}
+		.Err(e) => panic ("bench rule 1 failed: " + e.ToString())
+	}
+	match guard.AddDenyRule("no_rm", "contains(argsJson, \"rm -rf\") || contains(argsJson, \"DROP TABLE\")") {
+		.Ok(_) => {}
+		.Err(e) => panic ("bench rule 2 failed: " + e.ToString())
+	}
+	let toolNames: List[String] = ["read_file", "search", "sql_query", "http_get"]
+	let argsList: List[String] = ["{\"path\":\"/data/a.txt\"}", "{\"q\":\"lin lang\"}", "{\"sql\":\"SELECT 1\"}", "{\"url\":\"https://example.com\"}"]
+	let counter: List[I64] = [0]
+	b.Iter(() => {
+		let idx = counter[0] % toolNames.Len()
+		match guard.Check(toolNames[idx], argsList[idx], idx % 2) {
+			.Ok(_) => b.Keep(1)
+			.Err(_) => b.Keep(0)
+		}
+		counter.Set(0, counter[0] + 1)
+	})
+	b.Keep(counter[0])
+}
+
+@Bench
+fun BenchRagRecallTop5(b: ^testing.Bench) {
+	let dim: I64 = 16
+	var mem = match RagMemory.New(dim, 5, 128) {
+		.Ok(m) => m
+		.Err(e) => panic ("bench rag init failed: " + e.ToString())
+	}
+	var i: I64 = 0
+	for i < 200 {
+		let v = BenchVec(dim, i)
+		let text = "Entry " + i.ToString() + " covers vector indexing and pure Lin agent orchestration."
+		match mem.AddDoc("d" + i.ToString(), text, v.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => panic ("bench add doc failed: " + e.ToString())
+		}
+		i += 1
+	}
+	let q0 = BenchVec(dim, 7)
+	let q1 = BenchVec(dim, 53)
+	let q2 = BenchVec(dim, 129)
+	let q3 = BenchVec(dim, 191)
+	let counter: List[I64] = [0]
+	b.Iter(() => {
+		let idx = counter[0] % 4
+		let q = if idx == 0 {
+			q0
+		} else if idx == 1 {
+			q1
+		} else if idx == 2 {
+			q2
+		} else {
+			q3
+		}
+		match mem.RecallContext(q.AsSlice()) {
+			.Ok(ctx) => b.Keep(ctx.Len())
+			.Err(_) => b.Keep(-1)
+		}
+		counter.Set(0, counter[0] + 1)
+	})
+	b.Keep(counter[0])
+}
+
+@Bench
+fun BenchAgentLoop5StepsMock(b: ^testing.Bench) {
+	let tools = ToolRegistry.New()
+	match tools.Register(ToolSpec{
+		name: "step_tool"
+		description: "Returns a short step acknowledgement"
+		schemaJson: "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"}},\"required\":[\"n\"]}"
+	}, (argsJson: String) => .Ok("done:" + argsJson)) {
+		.Ok(_) => {}
+		.Err(e) => panic ("bench loop tool register failed: " + e.ToString())
+	}
+	var guard = PolicyGuard.New()
+	match guard.AddDenyRule("deny_high", "riskLevel >= 5") {
+		.Ok(_) => {}
+		.Err(e) => panic ("bench loop rule failed: " + e.ToString())
+	}
+	let mock = MockProvider.New()
+	mock.PushToolCalls("s1", [llm.ToolCall.Function("c1", "step_tool", "{\"n\":1}")])
+	mock.PushToolCalls("s2", [llm.ToolCall.Function("c2", "step_tool", "{\"n\":2}")])
+	mock.PushToolCalls("s3", [llm.ToolCall.Function("c3", "step_tool", "{\"n\":3}")])
+	mock.PushToolCalls("s4", [llm.ToolCall.Function("c4", "step_tool", "{\"n\":4}")])
+	mock.PushText("final answer after 5 steps")
+	mock.SetRepeat(true)
+
+	let loop = AgentLoop.New(mock.AsProvider(), tools, guard, AgentBudgets.Default())
+	let counter: List[I64] = [0]
+	b.Iter(() => {
+		match loop.Run("system prompt", "run 5 steps") {
+			.Ok(res) => b.Keep(res.steps * 1000 + res.totalTokens)
+			.Err(_) => b.Keep(-1)
+		}
+		counter.Set(0, counter[0] + 1)
+	})
+	b.Keep(counter[0])
+}

@@ -1,0 +1,305 @@
+//! Multi-turn ReAct `AgentLoop` with 3 hard budgets (`maxSteps`, `maxToolCalls`,
+//! `maxTotalTokens` via `tiktoken`), `PolicyGuard`, and `resilience` retry/breaker.
+
+import llm
+import resilience
+import std.rand
+import tiktoken
+
+/// One recorded trace event from an `AgentLoop` execution.
+pub struct AgentTraceStep {
+	pub step: I64
+	pub kind: String
+	pub toolName: String = ""
+	pub content: String
+	pub tokens: I64 = 0
+}
+
+/// Final outcome and audit trace returned by `AgentLoop.Run`.
+pub struct AgentResult {
+	pub output: String
+	pub steps: I64
+	pub toolCalls: I64
+	pub totalTokens: I64
+	pub trace: List[AgentTraceStep]
+}
+
+/// Advanced options for `AgentLoop` (with sensible defaults).
+pub struct AgentOptions {
+	pub model: String = "gpt-4o-mini"
+	pub maxOutputBytes: I64 = 65536
+	pub maxToolOutputBytes: I64 = 16384
+	pub maxToolOutputTokens: I64 = 4096
+	pub retryPolicy: resilience.RetryPolicy = resilience.RetryPolicy{
+		maxAttempts: 2
+		baseDelayMs: 0
+		maxDelayMs: 0
+		maxElapsedMs: 5000
+		backoff: .Fixed
+		jitter: false
+	}
+	pub breakerOptions: resilience.BreakerOptions = resilience.BreakerOptions{}
+}
+
+/// Multi-turn ReAct agent orchestration loop.
+///
+/// All provider and tool callbacks are executed strictly outside any lock (P8).
+pub struct AgentLoop {
+	provider: ModelProvider
+	tools: ToolRegistry
+	guard: PolicyGuard
+	budgets: AgentBudgets
+	opts: AgentOptions
+	breaker: resilience.CircuitBreaker
+	encoder: ?tiktoken.BpeEncoder
+}
+
+fun MakeBreaker(opts: resilience.BreakerOptions) -> resilience.CircuitBreaker {
+	match resilience.CircuitBreaker.New(opts) {
+		.Ok(b) => b
+		.Err(_) => resilience.CircuitBreaker.Default()
+	}
+}
+
+fun MakeEncoder() -> ?tiktoken.BpeEncoder {
+	match tiktoken.PresetMini() {
+		.Ok(e) => .Some(e)
+		.Err(_) => .None
+	}
+}
+
+fun LoopCountTokens(encoderOpt: ?tiktoken.BpeEncoder, text: String) -> I64 ! AgentError {
+	match encoderOpt {
+		.Some(enc) => CountTokensSafe(enc, text)
+		.None => .Err(AgentError.New(.Memory, "tiktoken encoder unavailable"))
+	}
+}
+
+fun LoopClipToolOutput(encoderOpt: ?tiktoken.BpeEncoder, raw: String, maxBytes: I64, maxTokens: I64) -> String ! AgentError {
+	let byBytes = ClipUtf8Bytes(raw, maxBytes)
+	match encoderOpt {
+		.Some(enc) => TruncateTokensSafe(enc, byBytes, maxTokens)
+		.None => .Ok(byBytes)
+	}
+}
+
+fun CallProviderWithResilience(provider: ModelProvider, req: llm.ChatRequest, policy: resilience.RetryPolicy, breaker: resilience.CircuitBreaker) -> llm.ChatResponse ! AgentError {
+	var rng = rand.Rng.FromSeed(1337 as U64)
+	var attempt: I64 = 1
+	var elapsedMs: I64 = 0
+	var lastErr = AgentError.New(.Provider, "provider call failed")
+	for {
+		if !breaker.Allow() {
+			return .Err(AgentError.New(.Provider, "provider circuit breaker is open"))
+		}
+		// Provider callback runs outside any lock (P8).
+		match provider.Chat(req) {
+			.Ok(resp) => {
+				breaker.RecordSuccess()
+				return .Ok(resp)
+			}
+			.Err(err) => {
+				breaker.RecordFailure()
+				lastErr = err
+				if err.kind != .Provider || err.detail == "non_retryable" { return .Err(err) }
+				if !policy.ShouldRetry(attempt, elapsedMs) { return .Err(err) }
+				let delay = policy.NextDelayMs(attempt, var rng)
+				if delay > policy.maxElapsedMs - elapsedMs { return .Err(err) }
+				elapsedMs += delay
+				attempt += 1
+			}
+		}
+	}
+	.Err(lastErr)
+}
+
+def AgentLoop {
+	/// Creates an `AgentLoop` with default `AgentOptions`.
+	pub fun New(provider: ModelProvider, tools: ToolRegistry, guard: PolicyGuard, budgets: AgentBudgets) -> AgentLoop {
+		let opts = AgentOptions{}
+		AgentLoop{
+			provider: provider
+			tools: tools
+			guard: guard
+			budgets: budgets
+			opts: opts
+			breaker: MakeBreaker(opts.breakerOptions)
+			encoder: MakeEncoder()
+		}
+	}
+
+	/// Creates an `AgentLoop` validating `budgets` and `opts`.
+	pub fun NewWithOptions(provider: ModelProvider, tools: ToolRegistry, guard: PolicyGuard, budgets: AgentBudgets, opts: AgentOptions) -> AgentLoop ! AgentError {
+		try budgets.Validate()
+		if opts.model.Len() == 0 {
+			return .Err(AgentError.New(.LimitExceeded, "model name must not be empty"))
+		}
+		if opts.maxOutputBytes <= 0 || opts.maxToolOutputBytes <= 0 || opts.maxToolOutputTokens <= 0 {
+			return .Err(AgentError.New(.LimitExceeded, "output limits must be positive"))
+		}
+		if let .Err(e) = opts.retryPolicy.Validate() {
+			return .Err(AgentError.WithDetail(.LimitExceeded, "invalid retry policy", e.ToString()))
+		}
+		let breaker = match resilience.CircuitBreaker.New(opts.breakerOptions) {
+			.Ok(b) => b
+			.Err(e) => return .Err(AgentError.WithDetail(.LimitExceeded, "invalid breaker options", e.ToString()))
+		}
+		.Ok(AgentLoop{
+			provider: provider
+			tools: tools
+			guard: guard
+			budgets: budgets
+			opts: opts
+			breaker: breaker
+			encoder: MakeEncoder()
+		})
+	}
+
+	/// Runs the ReAct loop for `systemPrompt` and `userPrompt`.
+	pub fun Run(self, systemPrompt: String, userPrompt: String) -> AgentResult ! AgentError {
+		self.RunWithContext(systemPrompt, userPrompt, "")
+	}
+
+	/// Runs the ReAct loop with an optional pre-recalled RAG `memoryContext`.
+	pub fun RunWithContext(self, systemPrompt: String, userPrompt: String, memoryContext: String) -> AgentResult ! AgentError {
+		try self.budgets.Validate()
+		let effectiveSystem = if memoryContext.Len() > 0 {
+			if systemPrompt.Len() > 0 {
+				systemPrompt + "\n\nContext:\n" + memoryContext
+			} else {
+				"Context:\n" + memoryContext
+			}
+		} else {
+			systemPrompt
+		}
+
+		let messages: List[llm.ChatMessage] = []
+		let trace: List[AgentTraceStep] = []
+		var totalTokens: I64 = 0
+
+		if effectiveSystem.Len() > 0 {
+			let sysTokens = try LoopCountTokens(self.encoder, effectiveSystem)
+			totalTokens += sysTokens
+			if totalTokens > self.budgets.maxTotalTokens {
+				return .Err(AgentError.New(.BudgetExceeded, "system prompt exceeds maxTotalTokens"))
+			}
+			messages.Push(llm.ChatMessage.System(effectiveSystem))
+			trace.Push(AgentTraceStep{
+				step: 0
+				kind: "system"
+				content: ClipUtf8Bytes(effectiveSystem, 512)
+				tokens: sysTokens
+			})
+		}
+
+		let userTokens = try LoopCountTokens(self.encoder, userPrompt)
+		totalTokens += userTokens
+		if totalTokens > self.budgets.maxTotalTokens {
+			return .Err(AgentError.New(.BudgetExceeded, "user prompt exceeds maxTotalTokens"))
+		}
+		messages.Push(llm.ChatMessage.User(userPrompt))
+		trace.Push(AgentTraceStep{
+			step: 0
+			kind: "user"
+			content: ClipUtf8Bytes(userPrompt, 512)
+			tokens: userTokens
+		})
+
+		let llmTools = self.tools.ToLlmTools()
+		var toolCallsCount: I64 = 0
+		var step: I64 = 1
+
+		for step <= self.budgets.maxSteps {
+			var req = llm.ChatRequest.New(self.opts.model, messages)
+			if llmTools.Len() > 0 {
+				req = req.WithTools(llmTools)
+			}
+			let resp = try CallProviderWithResilience(self.provider, req, self.opts.retryPolicy, self.breaker)
+			let content = resp.FirstContent()
+			let calls = resp.FirstToolCalls()
+
+			var assistantTokens = try LoopCountTokens(self.encoder, content)
+			var ci: I64 = 0
+			for ci < calls.Len() {
+				assistantTokens += try LoopCountTokens(self.encoder, calls[ci].function.name)
+				assistantTokens += try LoopCountTokens(self.encoder, calls[ci].function.arguments)
+				ci += 1
+			}
+			totalTokens += assistantTokens
+			if totalTokens > self.budgets.maxTotalTokens {
+				return .Err(AgentError.New(.BudgetExceeded, "maxTotalTokens exceeded"))
+			}
+
+			if calls.Len() == 0 {
+				let output = ClipUtf8Bytes(content, self.opts.maxOutputBytes)
+				trace.Push(AgentTraceStep{
+					step: step
+					kind: "final"
+					content: output
+					tokens: assistantTokens
+				})
+				return .Ok(AgentResult{
+					output: output
+					steps: step
+					toolCalls: toolCallsCount
+					totalTokens: totalTokens
+					trace: trace
+				})
+			}
+
+			messages.Push(llm.ChatMessage.AssistantToolCalls(content, calls))
+			trace.Push(AgentTraceStep{
+				step: step
+				kind: "assistant"
+				content: ClipUtf8Bytes(content, 512)
+				tokens: assistantTokens
+			})
+
+			var i: I64 = 0
+			for i < calls.Len() {
+				let tc = calls[i]
+				toolCallsCount += 1
+				if toolCallsCount > self.budgets.maxToolCalls {
+					return .Err(AgentError.New(.BudgetExceeded, "maxToolCalls exceeded"))
+				}
+				let toolName = tc.function.name
+				let argsJson = tc.function.arguments
+				let spec = match self.tools.GetSpec(toolName) {
+					.Some(s) => s
+					.None => return .Err(AgentError.New(.ToolNotFound, "unknown tool: " + toolName))
+				}
+				try self.guard.Check(spec.name, argsJson, spec.riskLevel)
+				let rawOut = try self.tools.Call(spec.name, argsJson)
+				try self.guard.CheckOutput(spec.name, rawOut, spec.riskLevel)
+				let clippedOut = try LoopClipToolOutput(self.encoder, rawOut, self.opts.maxToolOutputBytes, self.opts.maxToolOutputTokens)
+				let toolTokens = try LoopCountTokens(self.encoder, clippedOut)
+				totalTokens += toolTokens
+				if totalTokens > self.budgets.maxTotalTokens {
+					return .Err(AgentError.New(.BudgetExceeded, "maxTotalTokens exceeded after tool output"))
+				}
+				messages.Push(llm.ChatMessage.Tool(tc.id, clippedOut))
+				trace.Push(AgentTraceStep{
+					step: step
+					kind: "tool"
+					toolName: spec.name
+					content: ClipUtf8Bytes(clippedOut, 512)
+					tokens: toolTokens
+				})
+				i += 1
+			}
+			step += 1
+		}
+
+		.Err(AgentError.New(.BudgetExceeded, "maxSteps exceeded"))
+	}
+
+	/// Returns the current circuit breaker state.
+	pub fun BreakerState(self) -> resilience.BreakerState {
+		self.breaker.State()
+	}
+
+	/// Resets the internal circuit breaker back to `Closed`.
+	pub fun ResetBreaker(self) {
+		self.breaker.Reset()
+	}
+}

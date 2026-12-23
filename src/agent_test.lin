@@ -1,0 +1,276 @@
+@file:When(BuildTarget.IS_TEST)
+
+import llm
+import mcp
+import resilience
+import std.json
+import std.testing
+
+fun MakeUnitVec(dim: I64, hotIdx: I64) -> List[F32] {
+	let v = List[F32].WithCapacity(dim)
+	var i: I64 = 0
+	for i < dim {
+		if i == hotIdx {
+			v.Push(1.0 as F32)
+		} else {
+			v.Push(0.0 as F32)
+		}
+		i += 1
+	}
+	v
+}
+
+fun TestExpectOk[T](t: ^testing.Test, r: T ! AgentError, label: String) -> T {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(label + ": " + e.ToString())
+			panic "unreachable"
+		}
+	}
+}
+
+fun TestExpectErrKind[T](t: ^testing.Test, r: T ! AgentError, want: AgentErrorKind, label: String) {
+	match r {
+		.Ok(_) => t.Fail(label + ": expected error " + want.ToString() + ", got Ok")
+		.Err(e) => t.Equal(e.kind, want)
+	}
+}
+
+@Test
+fun TestToolRegistryValidateAndExportLlm(t: ^testing.Test) {
+	let tools = ToolRegistry.New()
+	let spec = ToolSpec{
+		name: "add"
+		description: "Adds two integers"
+		schemaJson: "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"additionalProperties\":false}"
+		riskLevel: 0
+	}
+	let regRes = tools.Register(spec, (argsJson: String) => .Ok("{\"ok\":true,\"args\":" + argsJson + "}"))
+	_ = TestExpectOk(t, regRes, "register add")
+	t.Equal(tools.Len(), 1)
+	t.Assert(tools.Has("add"), "tool add should exist")
+	let llmTools = tools.ToLlmTools()
+	t.Equal(llmTools.Len(), 1)
+	t.Equal(llmTools[0].function.name, "add")
+
+	let out = TestExpectOk(t, tools.Call("add", "{\"a\":2,\"b\":3}"), "call add")
+	t.Assert(out.Contains("\"ok\":true"), "tool output should contain ok flag")
+}
+
+@Test
+fun TestAgentLoopMultiTurnReActWithMock(t: ^testing.Test) {
+	let tools = ToolRegistry.New()
+	let spec = ToolSpec{
+		name: "lookup_weather"
+		description: "Returns weather for a city"
+		schemaJson: "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}"
+		riskLevel: 1
+	}
+	let regRes = tools.Register(spec, (argsJson: String) => {
+		if argsJson.Contains("Shanghai") { return .Ok("Sunny 24C") }
+		.Ok("Cloudy 18C")
+	})
+	_ = TestExpectOk(t, regRes, "register weather")
+
+	var guard = PolicyGuard.New()
+	_ = TestExpectOk(t, guard.AddDenyRule("no_danger", "riskLevel >= 3"), "add deny rule")
+
+	let mock = MockProvider.New()
+	mock.PushToolCalls("thinking", [llm.ToolCall.Function("call_1", "lookup_weather", "{\"city\":\"Shanghai\"}")])
+	mock.PushText("It is Sunny 24C in Shanghai.")
+
+	let loop = AgentLoop.New(mock.AsProvider(), tools, guard, AgentBudgets.Default())
+	let res = TestExpectOk(t, loop.Run("You are a helpful assistant.", "Weather in Shanghai?"), "run loop")
+	t.Equal(res.output, "It is Sunny 24C in Shanghai.")
+	t.Equal(res.steps, 2)
+	t.Equal(res.toolCalls, 1)
+	t.Assert(res.totalTokens > 0, "totalTokens must be counted via tiktoken")
+	t.Equal(mock.CallCount(), 2)
+	let reqs = mock.RecordedRequests()
+	t.Equal(reqs.Len(), 2)
+	t.Equal(reqs[0].tools.Len(), 1)
+	t.Assert(reqs[1].messages.Len() >= 4, "second request must include assistant tool call and tool result")
+}
+
+@Test
+fun TestAgentLoopRetryWithResilience(t: ^testing.Test) {
+	let tools = ToolRegistry.New()
+	let guard = PolicyGuard.New()
+	let mock = MockProvider.New()
+	mock.PushError(AgentError.New(.Provider, "transient 503"))
+	mock.PushText("recovered")
+
+	let opts = AgentOptions{
+		model: "mock-model"
+		retryPolicy: resilience.RetryPolicy{
+			maxAttempts: 3
+			baseDelayMs: 0
+			maxDelayMs: 0
+			maxElapsedMs: 5000
+			backoff: .Fixed
+			jitter: false
+		}
+		breakerOptions: resilience.BreakerOptions{
+			failureThreshold: 3
+			openDurationMs: 1000
+			halfOpenMaxProbes: 1
+			successThreshold: 1
+		}
+	}
+	let loop = TestExpectOk(t, AgentLoop.NewWithOptions(mock.AsProvider(), tools, guard, AgentBudgets.Default(), opts), "new loop")
+	let res = TestExpectOk(t, loop.Run("sys", "hi"), "run recovered")
+	t.Equal(res.output, "recovered")
+	t.Equal(mock.CallCount(), 2)
+	t.Equal(loop.BreakerState().ToString(), "Closed")
+}
+
+@Test
+fun TestMcpToolBridgeEndToEnd(t: ^testing.Test) {
+	let server = mcp.McpServer.New(mcp.Implementation{ name: "calc-srv"; version: "0.1.0" }, mcp.McpLimits.Default())
+	let mcpTool = mcp.NewTool("echo", "Echoes a message", "{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}},\"required\":[\"msg\"]}")
+	let sReg = server.RegisterTool(mcpTool, (args: json.JsonValue) => {
+		match args {
+			.Obj(m) => match m.Get("msg") {
+				.Some(.Str(s)) => .Ok(mcp.ToolResult.Text("echo:" + s))
+				_ => .Err(mcp.McpError.New(.InvalidParams, "missing msg"))
+			}
+			_ => .Err(mcp.McpError.New(.InvalidParams, "expected object"))
+		}
+	})
+	match sReg {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("server register failed: " + e.ToString())
+	}
+
+	let client = mcp.McpClient.New()
+	let initReq = match client.InitializeRequest() {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("init req failed: " + e.ToString())
+			panic "unreachable"
+		}
+	}
+	match server.HandleMessage(initReq) {
+		.Some(resp) => {
+			_ = client.HandleMessage(resp)
+		}
+		.None => t.Fail("expected initialize response")
+	}
+	let notif = match client.InitializedNotification() {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("notif failed: " + e.ToString())
+			panic "unreachable"
+		}
+	}
+	_ = server.HandleMessage(notif)
+
+	let bridge = McpToolBridge.New(client)
+	let listReq = TestExpectOk(t, bridge.ListToolsRequest(), "list req")
+	let listResp = match server.HandleMessage(listReq) {
+		.Some(s) => s
+		.None => {
+			t.Fail("expected tools/list response")
+			panic "unreachable"
+		}
+	}
+	_ = client.HandleMessage(listResp)
+
+	let registry = ToolRegistry.New()
+	let count = TestExpectOk(t, bridge.RegisterWithTransport(registry, listResp, (req: String) => {
+		match server.HandleMessage(req) {
+			.Some(r) => .Ok(r)
+			.None => .Err(AgentError.New(.Provider, "empty MCP response"))
+		}
+	}), "register via bridge")
+	t.Equal(count, 1)
+	let callOut = TestExpectOk(t, registry.Call("echo", "{\"msg\":\"lin\"}"), "call bridged echo")
+	t.Equal(callOut, "echo:lin")
+}
+
+@Test
+fun TestRagMemoryRecallAndTokenTrimming(t: ^testing.Test) {
+	var mem = TestExpectOk(t, RagMemory.New(4, 2, 12), "new rag memory")
+	let v0 = MakeUnitVec(4, 0)
+	let v1 = MakeUnitVec(4, 1)
+	let v2 = MakeUnitVec(4, 2)
+	_ = TestExpectOk(t, mem.AddDoc("d0", "Lin is a fast systems programming language with clean syntax.", v0.AsSlice()), "add d0")
+	_ = TestExpectOk(t, mem.AddDoc("d1", "Apples and oranges grow in orchards across warm climates.", v1.AsSlice()), "add d1")
+	_ = TestExpectOk(t, mem.AddDoc("d2", "Databases store structured tables on disk.", v2.AsSlice()), "add d2")
+	t.Equal(mem.Len(), 3)
+
+	let docs = TestExpectOk(t, mem.RecallDocs(v0.AsSlice()), "recall docs")
+	t.Equal(docs.Len(), 2)
+	t.Equal(docs[0].id, "d0")
+
+	let ctx = TestExpectOk(t, mem.RecallContext(v0.AsSlice()), "recall context")
+	t.Assert(ctx.Len() > 0, "context must be non-empty")
+	let used = TestExpectOk(t, mem.CountTokens(ctx), "count context tokens")
+	t.Assert(used <= 12, "recalled context must respect maxTokens=12, got " + used.ToString())
+	t.Assert(ctx.Contains("Lin"), "nearest document must lead context")
+
+	// Replacing an existing doc id keeps live count consistent.
+	_ = TestExpectOk(t, mem.AddDoc("d0", "Updated Lin doc.", v0.AsSlice()), "replace d0")
+	t.Equal(mem.Len(), 3)
+	t.Assert(mem.DeleteDoc("d1"), "delete d1 should return true")
+	t.Equal(mem.Len(), 2)
+}
+
+@Test
+fun TestWorkflowGraphDagAndApprovalPauseResume(t: ^testing.Test) {
+	var g = WorkflowGraph.New()
+	_ = TestExpectOk(t, g.AddNode("plan", (st: WorkflowState) => {
+		var next = st
+		next.values.Set("plan", "ready")
+		.Ok(.Next(next))
+	}), "add plan")
+	_ = TestExpectOk(t, g.AddNode("deploy", (st: WorkflowState) => {
+		var next = st
+		next.values.Set("deployed", "true")
+		.Ok(.Next(next))
+	}), "add deploy")
+	_ = TestExpectOk(t, g.AddNode("notify", (st: WorkflowState) => {
+		var next = st
+		next.values.Set("notified", "yes")
+		.Ok(.Done(next))
+	}), "add notify")
+	_ = TestExpectOk(t, g.AddEdge("plan", "deploy"), "edge plan->deploy")
+	_ = TestExpectOk(t, g.AddEdge("deploy", "notify"), "edge deploy->notify")
+	_ = TestExpectOk(t, g.PauseForApproval("deploy", "confirm production release"), "mark approval")
+	_ = TestExpectOk(t, g.Validate(), "validate DAG")
+
+	let paused = TestExpectOk(t, g.Run("plan", WorkflowState{}), "run until pause")
+	t.Assert(paused.paused, "workflow must pause before deploy")
+	t.Equal(paused.resumeNode, "deploy")
+	t.Equal(paused.pauseReason, "confirm production release")
+	t.Equal(paused.values.GetOr("plan", ""), "ready")
+	t.Equal(paused.values.GetOr("deployed", ""), "")
+
+	// Rejecting approval returns ApprovalRequired.
+	TestExpectErrKind(t, g.Resume(paused, false), .ApprovalRequired, "reject approval")
+
+	// Approving resumes through deploy -> notify.
+	let done = TestExpectOk(t, g.Resume(paused, true), "approve resume")
+	t.Assert(!done.paused, "resumed workflow should complete")
+	t.Equal(done.values.GetOr("deployed", ""), "true")
+	t.Equal(done.values.GetOr("notified", ""), "yes")
+	t.Equal(done.trace.Len(), 3)
+	t.Equal(done.trace[0], "plan")
+	t.Equal(done.trace[1], "deploy")
+	t.Equal(done.trace[2], "notify")
+}
+
+@Test
+fun TestPolicyGuardPreAndPostRules(t: ^testing.Test) {
+	var guard = PolicyGuard.New()
+	_ = TestExpectOk(t, guard.AddDenyRule("block_shell", "toolName == \"shell\""), "add shell rule")
+	_ = TestExpectOk(t, guard.AddDenyRule("block_secret_path", "contains(argsJson, \"/etc/shadow\")"), "add path rule")
+	_ = TestExpectOk(t, guard.AddDenyRule("block_high_risk", "riskLevel >= 3"), "add risk rule")
+	_ = TestExpectOk(t, guard.AddPostDenyRule("redact_secret", "contains(output, \"SECRET_KEY=\")"), "add post rule")
+	t.Equal(guard.RuleCount(), 3)
+	t.Equal(guard.PostRuleCount(), 1)
+
+	_ = TestExpectOk(t, guard.Check("read_file", "{\"path\":\"/tmp/ok.txt\"}", 1), "allow safe call")
+	_ = TestExpectOk(t, guard.CheckOutput("read_file", "hello world", 1), "allow safe output")
+}

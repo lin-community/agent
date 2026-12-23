@@ -1,0 +1,52 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
+
+import std.path
+import std.testing
+import std.time
+
+@Test
+fun TestKvBackedMemoryPersistence(t: ^testing.Test) {
+	let root = t.TempDir()
+	let storePath = path.Path.New(root).Join("rag-mem-" + time.NowNanos().ToString() + ".kv").ToString()
+	var mem = match KvBackedMemory.Open(storePath, 4, 2, 64) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("open kv memory failed: " + e.ToString())
+			panic "unreachable"
+		}
+	}
+	defer {
+		mem.Close()
+	}
+	let v0: List[F32] = [1.0 as F32, 0.0 as F32, 0.0 as F32, 0.0 as F32]
+	let v1: List[F32] = [0.0 as F32, 1.0 as F32, 0.0 as F32, 0.0 as F32]
+	match mem.AddDoc("doc_alpha", "Alpha persisted content", v0.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("add doc_alpha failed: " + e.ToString())
+	}
+	match mem.AddDoc("doc_beta", "Beta persisted content", v1.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("add doc_beta failed: " + e.ToString())
+	}
+	match mem.Sync() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("sync failed: " + e.ToString())
+	}
+	let got = match mem.GetDocText("doc_alpha") {
+		.Ok(.Some(s)) => s
+		.Ok(.None) => ""
+		.Err(e) => {
+			t.Fail("get doc failed: " + e.ToString())
+			""
+		}
+	}
+	t.Equal(got, "Alpha persisted content")
+	let ctx = match mem.RecallContext(v0.AsSlice()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("recall failed: " + e.ToString())
+			""
+		}
+	}
+	t.Assert(ctx.Contains("Alpha persisted content"), "recalled context must include persisted text")
+}

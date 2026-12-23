@@ -1,0 +1,272 @@
+//! Model provider abstraction: `ModelProvider`, `LlmProvider`, and offline `MockProvider`.
+
+import llm
+
+/// Function signature implementing one non-streaming chat completion turn.
+pub type ChatFn = (llm.ChatRequest) -> llm.ChatResponse ! AgentError
+
+/// Pluggable model provider handle consumed by `AgentLoop`.
+///
+/// Wraps a pure callback closure so providers remain target-independent and
+/// mockable without IO or locks.
+pub struct ModelProvider {
+	pub name: String
+	chatFn: ChatFn
+}
+
+def ModelProvider {
+	/// Builds a `ModelProvider` from a display name and completion callback.
+	pub fun FromFn(name: String, fn: ChatFn) -> ModelProvider {
+		ModelProvider{ name: name; chatFn: fn }
+	}
+
+	/// Returns the provider display name.
+	pub fun Name(self) -> String {
+		self.name
+	}
+
+	/// Executes one chat completion request.
+	pub fun Chat(self, req: llm.ChatRequest) -> llm.ChatResponse ! AgentError {
+		let fn = self.chatFn
+		fn(req)
+	}
+}
+
+/// Builds a synthetic `llm.ChatResponse` carrying a single assistant text message.
+pub fun BuildTextResponse(model: String, content: String) -> llm.ChatResponse {
+	let choice = llm.ChatChoice{
+		index: 0
+		message: llm.ChatMessage.Assistant(content)
+		finishReason: "stop"
+	}
+	llm.ChatResponse{
+		id: "mock-resp"
+		object: "chat.completion"
+		created: 0
+		model: model
+		choices: [choice]
+		usage: llm.Usage{ promptTokens: 0; completionTokens: 0; totalTokens: 0 }
+	}
+}
+
+/// Builds a synthetic `llm.ChatResponse` carrying assistant tool calls.
+pub fun BuildToolCallsResponse(model: String, content: String, toolCalls: List[llm.ToolCall]) -> llm.ChatResponse {
+	let choice = llm.ChatChoice{
+		index: 0
+		message: llm.ChatMessage.AssistantToolCalls(content, toolCalls)
+		finishReason: "tool_calls"
+	}
+	llm.ChatResponse{
+		id: "mock-resp"
+		object: "chat.completion"
+		created: 0
+		model: model
+		choices: [choice]
+		usage: llm.Usage{ promptTokens: 0; completionTokens: 0; totalTokens: 0 }
+	}
+}
+
+/// Adapter wrapping an `llm.Client` (OpenAI-compatible HTTP/HTTPS endpoint).
+pub struct LlmProvider {
+	pub client: llm.Client
+	pub model: String
+}
+
+def LlmProvider {
+	/// Creates an `LlmProvider` wrapping an existing `llm.Client` and model name.
+	pub fun New(client: llm.Client, model: String) -> LlmProvider {
+		LlmProvider{ client: client; model: model }
+	}
+
+	/// Creates an `LlmProvider` from an `llm.ClientConfig` and model name.
+	pub fun FromConfig(cfg: llm.ClientConfig, model: String) -> LlmProvider {
+		LlmProvider{ client: llm.Client.New(cfg); model: model }
+	}
+
+	/// Returns a copy targeting a different model name.
+	pub fun WithModel(self, model: String) -> LlmProvider {
+		LlmProvider{ client: self.client; model: model }
+	}
+
+	/// Executes a chat completion request over the network (`HAS_NET`).
+	@When(BuildTarget.HAS_NET)
+	pub fun Chat(self, req: llm.ChatRequest) -> llm.ChatResponse ! AgentError {
+		var effective = req
+		if effective.model.Len() == 0 {
+			effective.model = self.model
+		}
+		match self.client.Chat(effective) {
+			.Ok(resp) => .Ok(resp)
+			.Err(e) => {
+				let detail = if e.IsRetryable() { "retryable" } else { "non_retryable" }
+				.Err(AgentError.WithDetail(.Provider, e.Format(), detail))
+			}
+		}
+	}
+
+	/// Exposes this `LlmProvider` as a `ModelProvider` (`HAS_NET`).
+	@When(BuildTarget.HAS_NET)
+	pub fun AsProvider(self) -> ModelProvider {
+		let captured = self
+		ModelProvider.FromFn("llm:" + captured.model, (req: llm.ChatRequest) => captured.Chat(req))
+	}
+}
+
+struct MockTurn {
+	isError: Bool
+	response: llm.ChatResponse
+	error: AgentError
+}
+
+struct MockProviderState {
+	queue: List[MockTurn]
+	cursor: I64
+	repeat: Bool
+	hasFallback: Bool
+	fallback: MockTurn
+	recorded: List[llm.ChatRequest]
+	callCount: I64
+}
+
+/// Deterministic, concurrency-safe scripted provider for offline CI and tests.
+///
+/// Shares mutable queue state behind a `Channel[Bool]` mutex so concurrent
+/// coroutines can safely call `Chat` and inspect recorded requests.
+pub struct MockProvider {
+	state: ^MockProviderState
+	lock: Channel[Bool]
+}
+
+fun EmptyMockTurn() -> MockTurn {
+	MockTurn{
+		isError: false
+		response: BuildTextResponse("mock", "")
+		error: AgentError.New(.Provider, "")
+	}
+}
+
+def MockProvider {
+	/// Creates an empty `MockProvider`.
+	pub fun New() -> MockProvider {
+		let st = box MockProviderState{
+			queue: []
+			cursor: 0
+			repeat: false
+			hasFallback: false
+			fallback: EmptyMockTurn()
+			recorded: []
+			callCount: 0
+		}
+		MockProvider{ state: st; lock: NewAgentLock() }
+	}
+
+	/// Enqueues a scripted `llm.ChatResponse`.
+	pub fun PushResponse(self, resp: llm.ChatResponse) {
+		LockAgent(self.lock)
+		(*self.state).queue.Push(MockTurn{ isError: false; response: resp; error: AgentError.New(.Provider, "") })
+		UnlockAgent(self.lock)
+	}
+
+	/// Enqueues a scripted assistant text reply.
+	pub fun PushText(self, content: String) {
+		self.PushResponse(BuildTextResponse("mock", content))
+	}
+
+	/// Enqueues a scripted assistant tool-call turn.
+	pub fun PushToolCalls(self, content: String, toolCalls: List[llm.ToolCall]) {
+		self.PushResponse(BuildToolCallsResponse("mock", content, toolCalls))
+	}
+
+	/// Enqueues a scripted provider error.
+	pub fun PushError(self, err: AgentError) {
+		LockAgent(self.lock)
+		(*self.state).queue.Push(MockTurn{ isError: true; response: BuildTextResponse("mock", ""); error: err })
+		UnlockAgent(self.lock)
+	}
+
+	/// Configures a fallback text response returned when the queue is exhausted.
+	pub fun SetFallbackText(self, content: String) {
+		LockAgent(self.lock)
+		(*self.state).hasFallback = true
+		(*self.state).fallback = MockTurn{
+			isError: false
+			response: BuildTextResponse("mock", content)
+			error: AgentError.New(.Provider, "")
+		}
+		UnlockAgent(self.lock)
+	}
+
+	/// When enabled, cycles through queued turns indefinitely instead of exhausting.
+	pub fun SetRepeat(self, enabled: Bool) {
+		LockAgent(self.lock)
+		(*self.state).repeat = enabled
+		UnlockAgent(self.lock)
+	}
+
+	/// Returns the next scripted turn and records `req`.
+	pub fun Chat(self, req: llm.ChatRequest) -> llm.ChatResponse ! AgentError {
+		LockAgent(self.lock)
+		let st = self.state
+		(*st).recorded.Push(req)
+		(*st).callCount += 1
+		let qLen = (*st).queue.Len()
+		var hasTurn = false
+		var turn = EmptyMockTurn()
+		if (*st).cursor < qLen {
+			turn = (*st).queue[(*st).cursor]
+			(*st).cursor += 1
+			hasTurn = true
+		} else if (*st).repeat && qLen > 0 {
+			let idx = (*st).cursor % qLen
+			turn = (*st).queue[idx]
+			(*st).cursor += 1
+			hasTurn = true
+		} else if (*st).hasFallback {
+			turn = (*st).fallback
+			hasTurn = true
+		}
+		UnlockAgent(self.lock)
+		if !hasTurn {
+			return .Err(AgentError.New(.Provider, "mock provider queue exhausted"))
+		}
+		if turn.isError { return .Err(turn.error) }
+		.Ok(turn.response)
+	}
+
+	/// Exposes this `MockProvider` as a `ModelProvider`.
+	pub fun AsProvider(self) -> ModelProvider {
+		let captured = self
+		ModelProvider.FromFn("mock", (req: llm.ChatRequest) => captured.Chat(req))
+	}
+
+	/// Returns total number of calls received.
+	pub fun CallCount(self) -> I64 {
+		LockAgent(self.lock)
+		let n = (*self.state).callCount
+		UnlockAgent(self.lock)
+		n
+	}
+
+	/// Returns a snapshot copy of all recorded requests.
+	pub fun RecordedRequests(self) -> List[llm.ChatRequest] {
+		LockAgent(self.lock)
+		let src = (*self.state).recorded
+		let out = List[llm.ChatRequest].WithCapacity(src.Len())
+		var i: I64 = 0
+		for i < src.Len() {
+			out.Push(src[i])
+			i += 1
+		}
+		UnlockAgent(self.lock)
+		out
+	}
+
+	/// Clears the recorded requests and resets the queue cursor to 0.
+	pub fun Reset(self) {
+		LockAgent(self.lock)
+		(*self.state).cursor = 0
+		(*self.state).recorded.Clear()
+		(*self.state).callCount = 0
+		UnlockAgent(self.lock)
+	}
+}

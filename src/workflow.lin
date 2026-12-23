@@ -1,0 +1,303 @@
+//! Flat-arena DAG `WorkflowGraph` with DFS cycle detection and human-in-the-loop
+//! `PauseForApproval` / `Resume` support.
+
+/// Hard resource budgets for `WorkflowGraph`.
+pub struct WorkflowLimits {
+	pub maxNodes: I64 = 256
+	pub maxEdges: I64 = 1024
+	pub maxSteps: I64 = 256
+}
+
+/// Mutable state passed through workflow nodes and preserved across approval pauses.
+pub struct WorkflowState {
+	pub values: Map[String, String] = [:]
+	pub currentNode: String = ""
+	pub steps: I64 = 0
+	pub paused: Bool = false
+	pub pauseReason: String = ""
+	pub resumeNode: String = ""
+	pub trace: List[String] = []
+}
+
+/// Outcome returned by a single workflow node handler.
+pub enum NodeOutcome {
+	Next(WorkflowState)
+	Pause(WorkflowState, String)
+	Done(WorkflowState)
+}
+
+/// Node handler executed outside any lock (P8).
+pub type NodeHandler = (WorkflowState) -> NodeOutcome ! AgentError
+
+/// Convenience helper for handlers that pause execution for human approval.
+pub fun PauseStateForApproval(state: WorkflowState, reason: String) -> NodeOutcome {
+	.Pause(state, reason)
+}
+
+struct WorkflowNode {
+	id: String
+	handler: NodeHandler
+	requireApproval: Bool
+	approvalReason: String
+}
+
+/// Directed acyclic workflow graph stored in a flat arena (P2).
+pub struct WorkflowGraph {
+	limits: WorkflowLimits
+	nodes: List[WorkflowNode]
+	adj: List[List[I32]]
+	idToIdx: Map[String, I32]
+	edgeCount: I64
+}
+
+fun CloneWorkflowState(src: WorkflowState) -> WorkflowState {
+	let vals: Map[String, String] = [:]
+	for k, v in src.values {
+		vals.Set(k, v)
+	}
+	let tr = List[String].WithCapacity(src.trace.Len())
+	var i: I64 = 0
+	for i < src.trace.Len() {
+		tr.Push(src.trace[i])
+		i += 1
+	}
+	WorkflowState{
+		values: vals
+		currentNode: src.currentNode
+		steps: src.steps
+		paused: src.paused
+		pauseReason: src.pauseReason
+		resumeNode: src.resumeNode
+		trace: tr
+	}
+}
+
+/// Iterative 3-color DFS cycle check (0 = unvisited, 1 = visiting, 2 = done).
+fun HasCycleDfs(adj: List[List[I32]], nodeCount: I64) -> Bool {
+	let color = List[U8].WithCapacity(nodeCount)
+	var i: I64 = 0
+	for i < nodeCount {
+		color.Push(0u8)
+		i += 1
+	}
+	let stackNode: List[I32] = []
+	let stackEdge: List[I64] = []
+	var start: I64 = 0
+	for start < nodeCount {
+		if color[start] != 0u8 {
+			start += 1
+			continue
+		}
+		color[start] = 1u8
+		stackNode.Push(start as I32)
+		stackEdge.Push(0)
+		for stackNode.Len() > 0 {
+			let top = stackNode.Len() - 1
+			let u = stackNode[top] as I64
+			let ei = stackEdge[top]
+			let outs = adj[u]
+			if ei < outs.Len() {
+				stackEdge[top] = ei + 1
+				let v = outs[ei] as I64
+				if color[v] == 1u8 { return true }
+				if color[v] == 0u8 {
+					color[v] = 1u8
+					stackNode.Push(v as I32)
+					stackEdge.Push(0)
+				}
+			} else {
+				color[u] = 2u8
+				_ = stackNode.Pop()
+				_ = stackEdge.Pop()
+			}
+		}
+		start += 1
+	}
+	false
+}
+
+def WorkflowGraph {
+	/// Creates an empty `WorkflowGraph` with default limits.
+	pub fun New() -> WorkflowGraph {
+		WorkflowGraph{
+			limits: WorkflowLimits{}
+			nodes: []
+			adj: []
+			idToIdx: [:]
+			edgeCount: 0
+		}
+	}
+
+	/// Creates an empty `WorkflowGraph` with explicit limits.
+	pub fun NewWithLimits(limits: WorkflowLimits) -> WorkflowGraph ! AgentError {
+		if limits.maxNodes <= 0 || limits.maxEdges < 0 || limits.maxSteps <= 0 {
+			return .Err(AgentError.New(.LimitExceeded, "workflow limits must be positive"))
+		}
+		.Ok(WorkflowGraph{
+			limits: limits
+			nodes: []
+			adj: []
+			idToIdx: [:]
+			edgeCount: 0
+		})
+	}
+
+	/// Adds a node handler under `id`.
+	pub fun AddNode(var self, id: String, handler: NodeHandler) -> Unit ! AgentError {
+		if !IsValidAgentName(id) {
+			return .Err(AgentError.New(.LimitExceeded, "workflow node id must be 1..128 chars of [A-Za-z0-9_.-]"))
+		}
+		if self.idToIdx.Has(id) {
+			return .Err(AgentError.New(.LimitExceeded, "duplicate workflow node: " + id))
+		}
+		if self.nodes.Len() >= self.limits.maxNodes {
+			return .Err(AgentError.New(.LimitExceeded, "workflow maxNodes exceeded"))
+		}
+		let idx = self.nodes.Len() as I32
+		self.nodes.Push(WorkflowNode{
+			id: id
+			handler: handler
+			requireApproval: false
+			approvalReason: ""
+		})
+		self.adj.Push([])
+		self.idToIdx.Set(id, idx)
+		.Ok(.())
+	}
+
+	/// Adds a directed edge `from -> to`.
+	pub fun AddEdge(var self, from: String, to: String) -> Unit ! AgentError {
+		let fromIdx = match self.idToIdx.Get(from) {
+			.Some(i) => i
+			.None => return .Err(AgentError.New(.ToolNotFound, "unknown source node: " + from))
+		}
+		let toIdx = match self.idToIdx.Get(to) {
+			.Some(i) => i
+			.None => return .Err(AgentError.New(.ToolNotFound, "unknown target node: " + to))
+		}
+		if self.edgeCount >= self.limits.maxEdges {
+			return .Err(AgentError.New(.LimitExceeded, "workflow maxEdges exceeded"))
+		}
+		self.adj[fromIdx as I64].Push(toIdx)
+		self.edgeCount += 1
+		.Ok(.())
+	}
+
+	/// Marks `nodeId` as requiring human approval before executing.
+	pub fun PauseForApproval(var self, nodeId: String, reason: String) -> Unit ! AgentError {
+		let idx = match self.idToIdx.Get(nodeId) {
+			.Some(i) => i as I64
+			.None => return .Err(AgentError.New(.ToolNotFound, "unknown workflow node: " + nodeId))
+		}
+		var node = self.nodes[idx]
+		node.requireApproval = true
+		node.approvalReason = if reason.Len() == 0 { "approval required" } else { reason }
+		self.nodes[idx] = node
+		.Ok(.())
+	}
+
+	/// Returns the number of registered nodes.
+	pub fun NodeCount(self) -> I64 {
+		self.nodes.Len()
+	}
+
+	/// Returns the number of registered edges.
+	pub fun EdgeCount(self) -> I64 {
+		self.edgeCount
+	}
+
+	/// Validates that the graph is non-empty and acyclic (DFS cycle detection).
+	pub fun Validate(self) -> Unit ! AgentError {
+		if self.nodes.Len() == 0 {
+			return .Err(AgentError.New(.LimitExceeded, "workflow graph has no nodes"))
+		}
+		if HasCycleDfs(self.adj, self.nodes.Len()) {
+			return .Err(AgentError.New(.CycleDetected, "workflow graph contains a cycle"))
+		}
+		.Ok(.())
+	}
+
+	/// Executes the workflow starting at `startId`.
+	pub fun Run(self, startId: String, initialState: WorkflowState) -> WorkflowState ! AgentError {
+		self.RunFrom(startId, initialState, false)
+	}
+
+	/// Resumes a paused workflow after a human approval decision.
+	pub fun Resume(self, state: WorkflowState, approved: Bool) -> WorkflowState ! AgentError {
+		if !state.paused || state.resumeNode.Len() == 0 {
+			return .Err(AgentError.New(.ApprovalRequired, "workflow state is not paused"))
+		}
+		if !approved {
+			return .Err(AgentError.New(.ApprovalRequired, "approval rejected for node: " + state.resumeNode))
+		}
+		var next = CloneWorkflowState(state)
+		next.paused = false
+		next.pauseReason = ""
+		let target = next.resumeNode
+		next.resumeNode = ""
+		self.RunFrom(target, next, true)
+	}
+
+	fun RunFrom(self, startId: String, initialState: WorkflowState, skipFirstApproval: Bool) -> WorkflowState ! AgentError {
+		try self.Validate()
+		var currentIdx: I64 = match self.idToIdx.Get(startId) {
+			.Some(i) => i as I64
+			.None => return .Err(AgentError.New(.ToolNotFound, "unknown start node: " + startId))
+		}
+		var state = CloneWorkflowState(initialState)
+		state.paused = false
+		state.pauseReason = ""
+		var first = true
+		for {
+			let node = self.nodes[currentIdx]
+			if node.requireApproval && !(first && skipFirstApproval) {
+				state.currentNode = node.id
+				state.paused = true
+				state.pauseReason = node.approvalReason
+				state.resumeNode = node.id
+				return .Ok(state)
+			}
+			first = false
+			if state.steps >= self.limits.maxSteps {
+				return .Err(AgentError.New(.BudgetExceeded, "workflow maxSteps exceeded"))
+			}
+			state.currentNode = node.id
+			state.steps += 1
+			state.trace.Push(node.id)
+			let handler = node.handler
+			let outcome = try handler(state)
+			let outs = self.adj[currentIdx]
+			match outcome {
+				.Done(st) => {
+					var finalSt = CloneWorkflowState(st)
+					finalSt.currentNode = node.id
+					finalSt.paused = false
+					finalSt.pauseReason = ""
+					finalSt.resumeNode = ""
+					return .Ok(finalSt)
+				}
+				.Pause(st, reason) => {
+					var pausedSt = CloneWorkflowState(st)
+					pausedSt.currentNode = node.id
+					pausedSt.paused = true
+					pausedSt.pauseReason = if reason.Len() == 0 { "approval required" } else { reason }
+					if outs.Len() > 0 {
+						pausedSt.resumeNode = self.nodes[outs[0] as I64].id
+					} else {
+						pausedSt.resumeNode = node.id
+					}
+					return .Ok(pausedSt)
+				}
+				.Next(st) => {
+					state = CloneWorkflowState(st)
+					if outs.Len() == 0 {
+						state.currentNode = node.id
+						return .Ok(state)
+					}
+					currentIdx = outs[0] as I64
+				}
+			}
+		}
+		.Err(AgentError.New(.BudgetExceeded, "workflow maxSteps exceeded"))
+	}
+}

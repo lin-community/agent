@@ -1,0 +1,115 @@
+//! Optional persistent RAG memory backed by `kv` (`HAS_FS && HAS_THREADS`).
+
+@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
+
+import kv
+import std.strings
+
+/// Persistent RAG memory pairing in-memory vector recall with a `kv` text store.
+pub struct KvBackedMemory {
+	memory: RagMemory
+	store: kv.Kv
+}
+
+def KvBackedMemory {
+	/// Opens or creates a `kv`-backed memory store at `path` with default limits.
+	pub fun Open(path: String, dim: I64, topK: I64, maxTokens: I64) -> KvBackedMemory ! AgentError {
+		KvBackedMemory.OpenWithLimits(path, dim, topK, maxTokens, MemoryLimits{})
+	}
+
+	/// Opens or creates a `kv`-backed memory store at `path` with explicit limits.
+	pub fun OpenWithLimits(path: String, dim: I64, topK: I64, maxTokens: I64, limits: MemoryLimits) -> KvBackedMemory ! AgentError {
+		let memory = try RagMemory.NewWithLimits(dim, topK, maxTokens, limits)
+		let store = match kv.Open(path) {
+			.Ok(s) => s
+			.Err(e) => return .Err(AgentError.WithDetail(.Memory, "failed to open kv memory store", e.ToString()))
+		}
+		.Ok(KvBackedMemory{ memory: memory; store: store })
+	}
+
+	/// Persists `text` in `kv` under `id` and indexes `vec` in memory.
+	pub fun AddDoc(var self, id: String, text: String, vec: Slice[F32]) -> Unit ! AgentError {
+		if id.Len() == 0 {
+			return .Err(AgentError.New(.Memory, "document id must not be empty"))
+		}
+		if let .Err(e) = self.store.PutString(id, text) {
+			return .Err(AgentError.WithDetail(.Memory, "failed to persist document in kv", e.ToString()))
+		}
+		try self.memory.AddDoc(id, text, vec)
+		.Ok(.())
+	}
+
+	/// Fetches the persisted document text for `id` directly from `kv`.
+	pub fun GetDocText(self, id: String) -> ?String ! AgentError {
+		match self.store.Get(id) {
+			.Ok(.Some(bytes)) => {
+				let bs = bytes.AsSlice()
+				.Ok(.Some(String.FromBytes(bs)))
+			}
+			.Ok(.None) => .Ok(.None)
+			.Err(e) => .Err(AgentError.WithDetail(.Memory, "failed to read document from kv", e.ToString()))
+		}
+	}
+
+	/// Recalls top-K document IDs via vectors, loads persisted text from `kv`, and trims to `maxTokens`.
+	pub fun RecallContext(self, queryVec: Slice[F32]) -> String ! AgentError {
+		let docs = try self.memory.RecallDocs(queryVec)
+		if docs.Len() == 0 { return .Ok("") }
+		let sb = StringBuilder.New()
+		let maxTokens = self.memory.MaxTokens()
+		var usedTokens: I64 = 0
+		var i: I64 = 0
+		for i < docs.Len() {
+			let doc = docs[i]
+			let text = match try self.GetDocText(doc.id) {
+				.Some(t) => t
+				.None => doc.text
+			}
+			if text.Len() == 0 {
+				i += 1
+				continue
+			}
+			let tokCount = try self.memory.CountTokens(text)
+			let sep = if sb.Len() > 0 { "\n\n" } else { "" }
+			let sepTokens: I64 = if sep.Len() > 0 { 1 } else { 0 }
+			if usedTokens + sepTokens >= maxTokens { break }
+			let remaining = maxTokens - usedTokens - sepTokens
+			if tokCount <= remaining {
+				if sep.Len() > 0 {
+					sb.Append(sep)
+				}
+				sb.Append(text)
+				usedTokens += sepTokens + tokCount
+			} else {
+				let clipped = try self.memory.TrimText(text, remaining)
+				if clipped.Len() > 0 {
+					if sep.Len() > 0 {
+						sb.Append(sep)
+					}
+					sb.Append(clipped)
+				}
+				break
+			}
+			i += 1
+		}
+		.Ok(sb.Build())
+	}
+
+	/// Returns the number of live indexed documents.
+	pub fun Len(self) -> I64 {
+		self.memory.Len()
+	}
+
+	/// Flushes pending writes in the underlying `kv` store.
+	pub fun Sync(self) -> Unit ! AgentError {
+		match self.store.Sync() {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(AgentError.WithDetail(.Memory, "failed to sync kv memory store", e.ToString()))
+		}
+	}
+
+	/// Closes the underlying `kv` store handle (idempotent).
+	pub fun Close(self) {
+		self.store.Close()
+	}
+}

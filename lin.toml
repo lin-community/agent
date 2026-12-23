@@ -1,0 +1,18 @@
+[package]
+name = "agent"
+version = "0.1.0"
+entry = "src"
+lin = ">=0.20.0"
+description = "Pure-Lin AI Agent, RAG, tool-calling, policy guard, and workflow graph orchestration engine."
+description_zh = "纯 Lin AI Agent 编排引擎：支持多轮 ReAct 工具调用、JSON Schema 校验、MCP 桥接、expr 安全护栏、tiktoken 预算、vec-index/kv RAG 记忆与无环工作流图。"
+license = "Apache-2.0"
+
+[dependencies]
+"lin-community/llm" = ">=0.1.2"
+"lin-community/mcp" = ">=0.1.0"
+vec_index = { pkg = "lin-community/vec-index", version = ">=0.1.0" }
+"lin-community/tiktoken" = ">=0.1.0"
+"lin-community/expr" = ">=0.1.0"
+json_schema = { pkg = "lin-community/json-schema", version = ">=0.1.0" }
+"lin-community/resilience" = ">=0.1.0"
+"lin-community/kv" = ">=0.1.0"

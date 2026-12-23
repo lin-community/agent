@@ -1,0 +1,215 @@
+//! Structured errors, hard runtime budgets, and shared pure helpers for `agent`.
+
+import expr
+import std.json
+import std.strings
+
+/// Classification of errors returned by `agent` operations.
+pub enum AgentErrorKind {
+	Provider
+	ToolNotFound
+	ToolDenied
+	ToolArgsInvalid
+	BudgetExceeded
+	CycleDetected
+	ApprovalRequired
+	Memory
+	LimitExceeded
+}
+
+def AgentErrorKind: Eq, ToString {
+	pub fun Eq(self, other: AgentErrorKind) -> Bool {
+		match self {
+			.Provider => match other {
+				.Provider => true
+				_ => false
+			}
+			.ToolNotFound => match other {
+				.ToolNotFound => true
+				_ => false
+			}
+			.ToolDenied => match other {
+				.ToolDenied => true
+				_ => false
+			}
+			.ToolArgsInvalid => match other {
+				.ToolArgsInvalid => true
+				_ => false
+			}
+			.BudgetExceeded => match other {
+				.BudgetExceeded => true
+				_ => false
+			}
+			.CycleDetected => match other {
+				.CycleDetected => true
+				_ => false
+			}
+			.ApprovalRequired => match other {
+				.ApprovalRequired => true
+				_ => false
+			}
+			.Memory => match other {
+				.Memory => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+		}
+	}
+
+	/// Returns the canonical machine-friendly kind name.
+	pub fun ToString(self) -> String {
+		match self {
+			.Provider => "Provider"
+			.ToolNotFound => "ToolNotFound"
+			.ToolDenied => "ToolDenied"
+			.ToolArgsInvalid => "ToolArgsInvalid"
+			.BudgetExceeded => "BudgetExceeded"
+			.CycleDetected => "CycleDetected"
+			.ApprovalRequired => "ApprovalRequired"
+			.Memory => "Memory"
+			.LimitExceeded => "LimitExceeded"
+		}
+	}
+}
+
+/// Structured error carrying a matchable `kind`, safe `message`, and optional `detail`.
+pub struct AgentError {
+	pub kind: AgentErrorKind
+	pub message: String
+	pub detail: String = ""
+}
+
+def AgentError {
+	/// Creates an `AgentError` with `kind` and `message`.
+	pub fun New(kind: AgentErrorKind, message: String) -> AgentError {
+		AgentError{ kind: kind; message: message; detail: "" }
+	}
+
+	/// Creates an `AgentError` with an additional diagnostic `detail`.
+	pub fun WithDetail(kind: AgentErrorKind, message: String, detail: String) -> AgentError {
+		AgentError{ kind: kind; message: message; detail: detail }
+	}
+}
+
+def AgentError: ToString {
+	/// Formats a concise diagnostic summary.
+	pub fun ToString(self) -> String {
+		if self.detail.Len() > 0 {
+			return self.kind.ToString() + ": " + self.message + " (" + self.detail + ")"
+		}
+		self.kind.ToString() + ": " + self.message
+	}
+}
+
+/// Hard execution budgets enforced by `AgentLoop`.
+pub struct AgentBudgets {
+	pub maxSteps: I64 = 12
+	pub maxToolCalls: I64 = 24
+	pub maxTotalTokens: I64 = 32768
+	pub toolTimeoutMs: I64 = 15000
+}
+
+def AgentBudgets {
+	/// Returns default execution budgets.
+	pub fun Default() -> AgentBudgets {
+		AgentBudgets{}
+	}
+
+	/// Validates that all budget fields are strictly positive.
+	pub fun Validate(self) -> Unit ! AgentError {
+		if self.maxSteps <= 0 {
+			return .Err(AgentError.New(.LimitExceeded, "maxSteps must be > 0"))
+		}
+		if self.maxToolCalls < 0 {
+			return .Err(AgentError.New(.LimitExceeded, "maxToolCalls must be >= 0"))
+		}
+		if self.maxTotalTokens <= 0 {
+			return .Err(AgentError.New(.LimitExceeded, "maxTotalTokens must be > 0"))
+		}
+		if self.toolTimeoutMs <= 0 {
+			return .Err(AgentError.New(.LimitExceeded, "toolTimeoutMs must be > 0"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Validates a tool or workflow identifier: 1..128 bytes of `[A-Za-z0-9_.-]`.
+fun IsValidAgentName(name: String) -> Bool {
+	let n = name.Len()
+	if n < 1 || n > 128 { return false }
+	var i: I64 = 0
+	for i < n {
+		let b = name.ByteAt(i)
+		let ok = b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'_' || b == b'.' || b == b'-'
+		if !ok { return false }
+		i += 1
+	}
+	true
+}
+
+/// Truncates `s` to at most `maxBytes` bytes without splitting a UTF-8 code point.
+fun ClipUtf8Bytes(s: String, maxBytes: I64) -> String {
+	if maxBytes <= 0 { return "" }
+	let raw = s.Bytes()
+	if raw.Len() <= maxBytes { return s }
+	var end = maxBytes
+	for end > 0 && raw[end] & 0xC0u8 == 0x80u8 {
+		end -= 1
+	}
+	if end == 0 { return "" }
+	String.FromBytes(raw[0..end])
+}
+
+/// Creates a binary `Channel[Bool]` mutex (initialized unlocked).
+fun NewAgentLock() -> Channel[Bool] {
+	let sem = Channel[Bool].New(1)
+	_ = sem.TrySend(true)
+	sem
+}
+
+/// Acquires a binary `Channel[Bool]` mutex.
+fun LockAgent(sem: Channel[Bool]) {
+	_ = <-sem
+}
+
+/// Releases a binary `Channel[Bool]` mutex.
+fun UnlockAgent(sem: Channel[Bool]) {
+	_ = sem.TrySend(true)
+}
+
+const MAX_JSON_CONVERT_DEPTH: I64 = 32
+
+/// Converts a `std.json.JsonValue` into an `expr.ExprValue` with bounded recursion depth.
+fun JsonToExprValue(v: json.JsonValue, depth: I64) -> expr.ExprValue ! AgentError {
+	if depth > MAX_JSON_CONVERT_DEPTH {
+		return .Err(AgentError.New(.LimitExceeded, "JSON arguments exceed max nesting depth"))
+	}
+	match v {
+		.Null => .Ok(expr.ExprValue.Null)
+		.Bool(b) => .Ok(expr.ExprValue.Bool(b))
+		.Int(n) => .Ok(expr.ExprValue.Int(n))
+		.Float(f) => .Ok(expr.ExprValue.Float(f))
+		.Str(s) => .Ok(expr.ExprValue.Str(s))
+		.Arr(items) => {
+			let out = List[expr.ExprValue].WithCapacity(items.Len())
+			var i: I64 = 0
+			for i < items.Len() {
+				let elem = try JsonToExprValue(items[i], depth + 1)
+				out.Push(elem)
+				i += 1
+			}
+			.Ok(expr.ExprValue.Arr(out))
+		}
+		.Obj(m) => {
+			let out: Map[String, expr.ExprValue] = [:]
+			for k, val in m {
+				let ev = try JsonToExprValue(val, depth + 1)
+				out.Set(k, ev)
+			}
+			.Ok(expr.ExprValue.Obj(out))
+		}
+	}
+}
