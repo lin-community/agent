@@ -1,0 +1,95 @@
+# agent 0.1.0 — AI Quick Reference (llms.txt)
+
+> Pure-Lin AI Agent orchestration engine: multi-turn ReAct tool calling, JSON Schema checks, MCP bridge, `expr` fail-closed `PolicyGuard`, `tiktoken` budgets, `vec_index`/`kv` RAG memory, and acyclic workflow graph.
+
+- Package: `lin-community/agent` `0.1.0` (`lin >=0.20.0`, validated on `0.20.2`); `entry = "src"`; pure Lin (zero FFI).
+- `lin.toml` dependency:
+  ```toml
+  [dependencies]
+  "lin-community/agent" = ">=0.1.0"
+  "lin-community/llm" = ">=0.1.2"
+  ```
+- Direct deps (exact aliases): `llm`, `mcp`, `vec_index` (`lin-community/vec-index`), `tiktoken`, `expr`, `json_schema` (`lin-community/json-schema`), `resilience`, `kv`.
+- Gates: `LlmProvider.Chat` / `.AsProvider` (`HAS_NET`); `KvBackedMemory` (`HAS_FS && HAS_THREADS`).
+
+## Errors, Budgets & Providers
+- `enum AgentErrorKind { Provider ToolNotFound ToolDenied ToolArgsInvalid BudgetExceeded CycleDetected ApprovalRequired Memory LimitExceeded }`
+- `struct AgentError { pub kind: AgentErrorKind; pub message: String; pub detail: String = "" }` — `.New(kind, msg)`, `.WithDetail(kind, msg, detail)`.
+- `struct AgentBudgets { pub maxSteps: I64 = 12; pub maxToolCalls: I64 = 24; pub maxTotalTokens: I64 = 32768; pub toolTimeoutMs: I64 = 15000 }` — `.Default()`, `.Validate()`.
+- `type ChatFn = (llm.ChatRequest) -> llm.ChatResponse ! AgentError`
+- `ModelProvider`: `.FromFn(name, fn)`, `.Name()`, `.Chat(req)`. Helpers: `BuildTextResponse(model, content)`, `BuildToolCallsResponse(model, content, toolCalls)`.
+- `LlmProvider`: `.New(client: llm.Client, model)`, `.FromConfig(cfg: llm.ClientConfig, model)`, `.WithModel(model)`, `@When(HAS_NET) .Chat(req)`, `@When(HAS_NET) .AsProvider() -> ModelProvider` (sets `detail` to `"retryable"`/`"non_retryable"`).
+- `MockProvider` (mutex-guarded): `.New()`, `.PushResponse`, `.PushText`, `.PushToolCalls`, `.PushError`, `.SetFallbackText`, `.SetRepeat(enabled)`, `.Chat`, `.AsProvider()`, `.CallCount()`, `.RecordedRequests()`, `.Reset()`.
+
+## Tools, MCP Bridge & `PolicyGuard`
+- `struct ToolSpec { pub name: String; pub description: String; pub schemaJson: String; pub riskLevel: I64 = 0 }`
+- `type ToolFn = (String) -> String ! AgentError`
+- `struct ToolLimits { maxTools: 256; maxArgsBytes: 65536; maxOutputBytes: 16384 }`
+- `ToolRegistry` (mutex-guarded; **P8 lock-free `Call`**): `.New()`, `.NewWithLimits(limits)`, `.Register(spec, fn) ! AgentError`, `.Has(name)`, `.GetSpec(name) -> ?ToolSpec`, `.Len()`, `.Names()`, `.Call(name, argsJson) -> String ! AgentError`, `.ToLlmTools() -> List[llm.ToolDef]`.
+- `McpToolBridge`: `.New(client: mcp.McpClient)`, `.ListToolsRequest()`, `.ParseToolsList(rawResponse) -> List[ToolSpec]`, `.BuildCallToolRequest(name, argsJson)`, `.ExtractToolResultText(rawResponse)`, `.RegisterSpecs(registry, specs, invoker)`, `.RegisterWithTransport(registry, rawToolsListResponse, transport)`.
+- `struct PolicyLimits { maxRules: I64 = 128; maxExprBytes: I64 = 4096 }`
+- `PolicyGuard`: `.New()`, `.NewWithLimits(limits)`, `.AddDenyRule(var self, name, exprStr) ! AgentError`, `.AddPostDenyRule(var self, name, exprStr) ! AgentError`, `.Check(toolName, argsJson, riskLevel) ! AgentError`, `.CheckOutput(toolName, output, riskLevel) ! AgentError`, `.RuleCount()`, `.PostRuleCount()`.
+
+## Loop, RAG Memory & Workflow DAG
+- `struct AgentTraceStep { step: I64; kind: String; toolName: String = ""; content: String; tokens: I64 = 0 }` (`kind`: `"system"|"user"|"assistant"|"tool"|"final"`).
+- `struct AgentResult { output: String; steps: I64; toolCalls: I64; totalTokens: I64; trace: List[AgentTraceStep] }`.
+- `struct AgentOptions { model: "gpt-4o-mini"; maxOutputBytes: 65536; maxToolOutputBytes: 16384; maxToolOutputTokens: 4096; retryPolicy: resilience.RetryPolicy; breakerOptions: resilience.BreakerOptions }`.
+- `AgentLoop`: `.New(provider, tools, guard, budgets)`, `.NewWithOptions(provider, tools, guard, budgets, opts) ! AgentError`, `.Run(systemPrompt, userPrompt) -> AgentResult ! AgentError`, `.RunWithContext(systemPrompt, userPrompt, memoryContext)`, `.BreakerState()`, `.ResetBreaker()`.
+- `struct MemoryLimits { maxDocs: 100000; maxDocBytes: 65536; maxRecallTokens: 131072 }`, `struct MemoryDoc { id: String; text: String; score: F32; tokens: I64 }`.
+- `RagMemory`: `.New(dim, topK, maxTokens) ! AgentError`, `.NewWithLimits(dim, topK, maxTokens, limits)`, `.AddDoc(var self, id, text, vec: Slice[F32])`, `.DeleteDoc(var self, id) -> Bool`, `.Len()`, `.MaxTokens()`, `.TopK()`, `.CountTokens(text)`, `.TrimText(text, maxTokens)`, `.RecallDocs(queryVec) -> List[MemoryDoc]`, `.RecallContext(queryVec) -> String`.
+- `KvBackedMemory` (`HAS_FS && HAS_THREADS`): `.Open(path, dim, topK, maxTokens)`, `.OpenWithLimits(...)`, `.AddDoc(var self, id, text, vec)`, `.GetDocText(id) -> ?String`, `.RecallContext(queryVec)`, `.Len()`, `.Sync()`, `.Close()`.
+- `struct WorkflowLimits { maxNodes: 256; maxEdges: 1024; maxSteps: 256 }`.
+- `struct WorkflowState { values: Map[String, String] = [:]; currentNode: String = ""; steps: I64 = 0; paused: Bool = false; pauseReason: String = ""; resumeNode: String = ""; trace: List[String] = [] }`.
+- `enum NodeOutcome { Next(WorkflowState) Pause(WorkflowState, String) Done(WorkflowState) }`, `type NodeHandler = (WorkflowState) -> NodeOutcome ! AgentError`, `PauseStateForApproval(state, reason)`.
+- `WorkflowGraph`: `.New()`, `.NewWithLimits(limits)`, `.AddNode(var self, id, handler)`, `.AddEdge(var self, from, to)`, `.PauseForApproval(var self, nodeId, reason)`, `.NodeCount()`, `.EdgeCount()`, `.Validate()` (3-color DFS cycle check -> `.CycleDetected`), `.Run(startId, initialState)`, `.Resume(state, approved: Bool)`.
+
+## Security & Gotcha Rules
+- **`PolicyGuard` is fail-closed**: declare `var guard = agent.PolicyGuard.New()`. Pre-call env: `toolName`, `argsJson`, `riskLevel`, `args` (parsed JSON depth `<=32`; empty/unparseable `argsJson` binds `args = {}`). Post-call env: `toolName`, `output`, `outputLen`, `riskLevel`. Returning `.Bool(true)`, **any `Eval` error, OR any non-`Bool` result** denies with `.ToolDenied`. `CheckOutput` runs on **unclipped** `rawOut` before truncation!
+- **`ToolRegistry.Call` lock-free + panic recovery**: releases mutex before size check, `json_schema.ValidateJson` (empty `argsJson` -> `"{}"`), and `recover { fn(args) }` (panics convert to `.Provider` error). Output clipped on UTF-8 boundary.
+- **`AgentLoop` gotchas**: `AgentBudgets.Validate()` allows `maxToolCalls == 0`; `toolTimeoutMs` is validated `> 0` but **not enforced** inside `RunWithContext`. Retries use fixed RNG seed `1337` and **do not sleep** between attempts (only accumulate `elapsedMs`), stopping when `kind != .Provider || detail == "non_retryable"`.
+- **`RagMemory` slot budget**: `docIds` is append-only, so deleted/replaced docs still count toward `limits.maxDocs`. `AddDoc` inserts new vector before deleting the old slot.
+- **`WorkflowGraph` edges**: `Next(st)` follows only the **first** outgoing edge `outs[0]`. `PauseForApproval(nodeId, reason)` pauses **before** `nodeId`; `Resume(st, false)` returns `.ApprovalRequired`.
+- **`--race` note**: concurrent stress tests are placed first per `#ISSUE-061`.
+
+## Quick Recipes
+
+### 1. ReAct Loop with Schema Check & Fail-Closed `PolicyGuard`
+```lin
+import agent
+import llm
+
+fun RunDemo() -> agent.AgentResult ! agent.AgentError {
+	let tools = agent.ToolRegistry.New()
+	try tools.Register(agent.ToolSpec{
+		name: "lookup_weather"
+		description: "Returns weather for a city"
+		schemaJson: "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}"
+		riskLevel: 1
+	}, (argsJson: String) => .Ok("Sunny 24C"))
+
+	var guard = agent.PolicyGuard.New()
+	try guard.AddDenyRule("no_high_risk", "riskLevel >= 3")
+
+	let mock = agent.MockProvider.New()
+	mock.PushToolCalls("thinking", [llm.ToolCall.Function("c1", "lookup_weather", "{\"city\":\"Shanghai\"}")])
+	mock.PushText("It is Sunny 24C in Shanghai.")
+
+	let loop = agent.AgentLoop.New(mock.AsProvider(), tools, guard, agent.AgentBudgets.Default())
+	loop.Run("You are a helpful assistant.", "Weather in Shanghai?")
+}
+```
+
+### 2. Acyclic Workflow Graph with Human Approval Pause/Resume
+```lin
+import agent
+
+fun RunWorkflow() -> agent.WorkflowState ! agent.AgentError {
+	var wf = agent.WorkflowGraph.New()
+	try wf.AddNode("draft", (st: agent.WorkflowState) => .Ok(.Next(st)))
+	try wf.AddNode("deploy", (st: agent.WorkflowState) => .Ok(.Done(st)))
+	try wf.AddEdge("draft", "deploy")
+	try wf.PauseForApproval("deploy", "Confirm production deploy")
+	let paused = try wf.Run("draft", agent.WorkflowState{})
+	wf.Resume(paused, true)
+}
+```
