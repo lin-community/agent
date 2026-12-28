@@ -99,7 +99,9 @@ fun HasCycleDfs(adj: List[List[I32]], nodeCount: I64) -> Bool {
 			if ei < outs.Len() {
 				stackEdge[top] = ei + 1
 				let v = outs[ei] as I64
-				if color[v] == 1u8 { return true }
+				if color[v] == 1u8 {
+					return true
+				}
 				if color[v] == 0u8 {
 					color[v] = 1u8
 					stackNode.Push(v as I32)
@@ -191,7 +193,11 @@ def WorkflowGraph {
 		}
 		var node = self.nodes[idx]
 		node.requireApproval = true
-		node.approvalReason = if reason.Len() == 0 { "approval required" } else { reason }
+		node.approvalReason = if reason.Len() == 0 {
+			"approval required"
+		} else {
+			reason
+		}
 		self.nodes[idx] = node
 		.Ok(.())
 	}
@@ -238,7 +244,12 @@ def WorkflowGraph {
 		self.RunFrom(target, next, true)
 	}
 
-	fun RunFrom(self, startId: String, initialState: WorkflowState, skipFirstApproval: Bool) -> WorkflowState ! AgentError {
+	fun RunFrom(
+		self,
+		startId: String,
+		initialState: WorkflowState,
+		skipFirstApproval: Bool,
+	) -> WorkflowState ! AgentError {
 		try self.Validate()
 		var currentIdx: I64 = match self.idToIdx.Get(startId) {
 			.Some(i) => i as I64
@@ -280,7 +291,11 @@ def WorkflowGraph {
 					var pausedSt = CloneWorkflowState(st)
 					pausedSt.currentNode = node.id
 					pausedSt.paused = true
-					pausedSt.pauseReason = if reason.Len() == 0 { "approval required" } else { reason }
+					pausedSt.pauseReason = if reason.Len() == 0 {
+						"approval required"
+					} else {
+						reason
+					}
 					if outs.Len() > 0 {
 						pausedSt.resumeNode = self.nodes[outs[0] as I64].id
 					} else {

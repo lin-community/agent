@@ -98,7 +98,11 @@ def LlmProvider {
 		match self.client.Chat(effective) {
 			.Ok(resp) => .Ok(resp)
 			.Err(e) => {
-				let detail = if e.IsRetryable() { "retryable" } else { "non_retryable" }
+				let detail = if e.IsRetryable() {
+					"retryable"
+				} else {
+					"non_retryable"
+				}
 				.Err(AgentError.WithDetail(.Provider, e.Format(), detail))
 			}
 		}
@@ -229,7 +233,9 @@ def MockProvider {
 		if !hasTurn {
 			return .Err(AgentError.New(.Provider, "mock provider queue exhausted"))
 		}
-		if turn.isError { return .Err(turn.error) }
+		if turn.isError {
+			return .Err(turn.error)
+		}
 		.Ok(turn.response)
 	}
 

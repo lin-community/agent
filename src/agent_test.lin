@@ -43,10 +43,10 @@ fun TestToolRegistryValidateAndExportLlm(t: ^testing.Test) {
 	let spec = ToolSpec{
 		name: "add"
 		description: "Adds two integers"
-		schemaJson: "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"additionalProperties\":false}"
+		schemaJson: #"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"],"additionalProperties":false}"#
 		riskLevel: 0
 	}
-	let regRes = tools.Register(spec, (argsJson: String) => .Ok("{\"ok\":true,\"args\":" + argsJson + "}"))
+	let regRes = tools.Register(spec, (argsJson: String) => .Ok(#"{"ok":true,"args":"# + argsJson + "}"))
 	_ = TestExpectOk(t, regRes, "register add")
 	t.Equal(tools.Len(), 1)
 	t.Assert(tools.Has("add"), "tool add should exist")
@@ -54,8 +54,8 @@ fun TestToolRegistryValidateAndExportLlm(t: ^testing.Test) {
 	t.Equal(llmTools.Len(), 1)
 	t.Equal(llmTools[0].function.name, "add")
 
-	let out = TestExpectOk(t, tools.Call("add", "{\"a\":2,\"b\":3}"), "call add")
-	t.Assert(out.Contains("\"ok\":true"), "tool output should contain ok flag")
+	let out = TestExpectOk(t, tools.Call("add", #"{"a":2,"b":3}"#), "call add")
+	t.Assert(out.Contains(#""ok":true"#), "tool output should contain ok flag")
 }
 
 @Test
@@ -64,11 +64,13 @@ fun TestAgentLoopMultiTurnReActWithMock(t: ^testing.Test) {
 	let spec = ToolSpec{
 		name: "lookup_weather"
 		description: "Returns weather for a city"
-		schemaJson: "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}"
+		schemaJson: #"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}"#
 		riskLevel: 1
 	}
 	let regRes = tools.Register(spec, (argsJson: String) => {
-		if argsJson.Contains("Shanghai") { return .Ok("Sunny 24C") }
+		if argsJson.Contains("Shanghai") {
+			return .Ok("Sunny 24C")
+		}
 		.Ok("Cloudy 18C")
 	})
 	_ = TestExpectOk(t, regRes, "register weather")
@@ -77,7 +79,7 @@ fun TestAgentLoopMultiTurnReActWithMock(t: ^testing.Test) {
 	_ = TestExpectOk(t, guard.AddDenyRule("no_danger", "riskLevel >= 3"), "add deny rule")
 
 	let mock = MockProvider.New()
-	mock.PushToolCalls("thinking", [llm.ToolCall.Function("call_1", "lookup_weather", "{\"city\":\"Shanghai\"}")])
+	mock.PushToolCalls("thinking", [llm.ToolCall.Function("call_1", "lookup_weather", #"{"city":"Shanghai"}"#)])
 	mock.PushText("It is Sunny 24C in Shanghai.")
 
 	let loop = AgentLoop.New(mock.AsProvider(), tools, guard, AgentBudgets.Default())
@@ -118,7 +120,11 @@ fun TestAgentLoopRetryWithResilience(t: ^testing.Test) {
 			successThreshold: 1
 		}
 	}
-	let loop = TestExpectOk(t, AgentLoop.NewWithOptions(mock.AsProvider(), tools, guard, AgentBudgets.Default(), opts), "new loop")
+	let loop = TestExpectOk(
+		t,
+		AgentLoop.NewWithOptions(mock.AsProvider(), tools, guard, AgentBudgets.Default(), opts),
+		"new loop",
+	)
 	let res = TestExpectOk(t, loop.Run("sys", "hi"), "run recovered")
 	t.Equal(res.output, "recovered")
 	t.Equal(mock.CallCount(), 2)
@@ -128,8 +134,12 @@ fun TestAgentLoopRetryWithResilience(t: ^testing.Test) {
 @Test
 fun TestMcpToolBridgeEndToEnd(t: ^testing.Test) {
 	let server = mcp.McpServer.New(mcp.Implementation{ name: "calc-srv"; version: "0.1.0" }, mcp.McpLimits.Default())
-	let mcpTool = mcp.NewTool("echo", "Echoes a message", "{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}},\"required\":[\"msg\"]}")
-	let sReg = server.RegisterTool(mcpTool, (args: json.JsonValue) => {
+	let mcpTool = mcp.NewTool(
+		"echo",
+		"Echoes a message",
+		#"{"type":"object","properties":{"msg":{"type":"string"}},"required":["msg"]}"#,
+	)
+	let sReg = server.RegisterTool(mcpTool, (args: json.Value) => {
 		match args {
 			.Obj(m) => match m.Get("msg") {
 				.Some(.Str(s)) => .Ok(mcp.ToolResult.Text("echo:" + s))
@@ -178,14 +188,18 @@ fun TestMcpToolBridgeEndToEnd(t: ^testing.Test) {
 	_ = client.HandleMessage(listResp)
 
 	let registry = ToolRegistry.New()
-	let count = TestExpectOk(t, bridge.RegisterWithTransport(registry, listResp, (req: String) => {
-		match server.HandleMessage(req) {
-			.Some(r) => .Ok(r)
-			.None => .Err(AgentError.New(.Provider, "empty MCP response"))
-		}
-	}), "register via bridge")
+	let count = TestExpectOk(
+		t,
+		bridge.RegisterWithTransport(registry, listResp, (req: String) => {
+			match server.HandleMessage(req) {
+				.Some(r) => .Ok(r)
+				.None => .Err(AgentError.New(.Provider, "empty MCP response"))
+			}
+		}),
+		"register via bridge",
+	)
 	t.Equal(count, 1)
-	let callOut = TestExpectOk(t, registry.Call("echo", "{\"msg\":\"lin\"}"), "call bridged echo")
+	let callOut = TestExpectOk(t, registry.Call("echo", #"{"msg":"lin"}"#), "call bridged echo")
 	t.Equal(callOut, "echo:lin")
 }
 
@@ -195,8 +209,16 @@ fun TestRagMemoryRecallAndTokenTrimming(t: ^testing.Test) {
 	let v0 = MakeUnitVec(4, 0)
 	let v1 = MakeUnitVec(4, 1)
 	let v2 = MakeUnitVec(4, 2)
-	_ = TestExpectOk(t, mem.AddDoc("d0", "Lin is a fast systems programming language with clean syntax.", v0.AsSlice()), "add d0")
-	_ = TestExpectOk(t, mem.AddDoc("d1", "Apples and oranges grow in orchards across warm climates.", v1.AsSlice()), "add d1")
+	_ = TestExpectOk(
+		t,
+		mem.AddDoc("d0", "Lin is a fast systems programming language with clean syntax.", v0.AsSlice()),
+		"add d0",
+	)
+	_ = TestExpectOk(
+		t,
+		mem.AddDoc("d1", "Apples and oranges grow in orchards across warm climates.", v1.AsSlice()),
+		"add d1",
+	)
 	_ = TestExpectOk(t, mem.AddDoc("d2", "Databases store structured tables on disk.", v2.AsSlice()), "add d2")
 	t.Equal(mem.Len(), 3)
 
@@ -220,21 +242,33 @@ fun TestRagMemoryRecallAndTokenTrimming(t: ^testing.Test) {
 @Test
 fun TestWorkflowGraphDagAndApprovalPauseResume(t: ^testing.Test) {
 	var g = WorkflowGraph.New()
-	_ = TestExpectOk(t, g.AddNode("plan", (st: WorkflowState) => {
-		var next = st
-		next.values.Set("plan", "ready")
-		.Ok(.Next(next))
-	}), "add plan")
-	_ = TestExpectOk(t, g.AddNode("deploy", (st: WorkflowState) => {
-		var next = st
-		next.values.Set("deployed", "true")
-		.Ok(.Next(next))
-	}), "add deploy")
-	_ = TestExpectOk(t, g.AddNode("notify", (st: WorkflowState) => {
-		var next = st
-		next.values.Set("notified", "yes")
-		.Ok(.Done(next))
-	}), "add notify")
+	_ = TestExpectOk(
+		t,
+		g.AddNode("plan", (st: WorkflowState) => {
+			let next = st
+			next.values.Set("plan", "ready")
+			.Ok(.Next(next))
+		}),
+		"add plan",
+	)
+	_ = TestExpectOk(
+		t,
+		g.AddNode("deploy", (st: WorkflowState) => {
+			let next = st
+			next.values.Set("deployed", "true")
+			.Ok(.Next(next))
+		}),
+		"add deploy",
+	)
+	_ = TestExpectOk(
+		t,
+		g.AddNode("notify", (st: WorkflowState) => {
+			let next = st
+			next.values.Set("notified", "yes")
+			.Ok(.Done(next))
+		}),
+		"add notify",
+	)
 	_ = TestExpectOk(t, g.AddEdge("plan", "deploy"), "edge plan->deploy")
 	_ = TestExpectOk(t, g.AddEdge("deploy", "notify"), "edge deploy->notify")
 	_ = TestExpectOk(t, g.PauseForApproval("deploy", "confirm production release"), "mark approval")
@@ -264,13 +298,13 @@ fun TestWorkflowGraphDagAndApprovalPauseResume(t: ^testing.Test) {
 @Test
 fun TestPolicyGuardPreAndPostRules(t: ^testing.Test) {
 	var guard = PolicyGuard.New()
-	_ = TestExpectOk(t, guard.AddDenyRule("block_shell", "toolName == \"shell\""), "add shell rule")
-	_ = TestExpectOk(t, guard.AddDenyRule("block_secret_path", "contains(argsJson, \"/etc/shadow\")"), "add path rule")
+	_ = TestExpectOk(t, guard.AddDenyRule("block_shell", #"toolName == "shell""#), "add shell rule")
+	_ = TestExpectOk(t, guard.AddDenyRule("block_secret_path", #"contains(argsJson, "/etc/shadow")"#), "add path rule")
 	_ = TestExpectOk(t, guard.AddDenyRule("block_high_risk", "riskLevel >= 3"), "add risk rule")
-	_ = TestExpectOk(t, guard.AddPostDenyRule("redact_secret", "contains(output, \"SECRET_KEY=\")"), "add post rule")
+	_ = TestExpectOk(t, guard.AddPostDenyRule("redact_secret", #"contains(output, "SECRET_KEY=")"#), "add post rule")
 	t.Equal(guard.RuleCount(), 3)
 	t.Equal(guard.PostRuleCount(), 1)
 
-	_ = TestExpectOk(t, guard.Check("read_file", "{\"path\":\"/tmp/ok.txt\"}", 1), "allow safe call")
+	_ = TestExpectOk(t, guard.Check("read_file", #"{"path":"/tmp/ok.txt"}"#, 1), "allow safe call")
 	_ = TestExpectOk(t, guard.CheckOutput("read_file", "hello world", 1), "allow safe output")
 }

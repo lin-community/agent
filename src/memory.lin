@@ -39,7 +39,9 @@ pub struct RagMemory {
 
 fun ValidUtf8PrefixLen(data: Slice[U8]) -> I64 {
 	let n = data.Len()
-	if n == 0 { return 0 }
+	if n == 0 {
+		return 0
+	}
 	var i: I64 = 0
 	var lastValid: I64 = 0
 	for i < n {
@@ -47,26 +49,30 @@ fun ValidUtf8PrefixLen(data: Slice[U8]) -> I64 {
 		var width: I64 = 0
 		if b0 < 0x80u8 {
 			width = 1
-		} else if b0 & 0xE0u8 == 0xC0u8 {
+		} else if (b0 & 0xE0u8) == 0xC0u8 {
 			width = 2
-		} else if b0 & 0xF0u8 == 0xE0u8 {
+		} else if (b0 & 0xF0u8) == 0xE0u8 {
 			width = 3
-		} else if b0 & 0xF8u8 == 0xF0u8 {
+		} else if (b0 & 0xF8u8) == 0xF0u8 {
 			width = 4
 		} else {
 			break
 		}
-		if i + width > n { break }
+		if i + width > n {
+			break
+		}
 		var ok = true
 		var k: I64 = 1
 		for k < width {
-			if data[i + k] & 0xC0u8 != 0x80u8 {
+			if (data[i + k] & 0xC0u8) != 0x80u8 {
 				ok = false
 				break
 			}
 			k += 1
 		}
-		if !ok { break }
+		if !ok {
+			break
+		}
 		i += width
 		lastValid = i
 	}
@@ -75,7 +81,9 @@ fun ValidUtf8PrefixLen(data: Slice[U8]) -> I64 {
 
 /// Counts tokens treating all text as ordinary (never errors on special-token literals).
 fun CountTokensSafe(enc: tiktoken.BpeEncoder, text: String) -> I64 ! AgentError {
-	if text.Len() == 0 { return .Ok(0) }
+	if text.Len() == 0 {
+		return .Ok(0)
+	}
 	match enc.CountTokensOrdinary(text) {
 		.Ok(n) => .Ok(n)
 		.Err(e) => .Err(AgentError.WithDetail(.Memory, "token count failed", e.ToString()))
@@ -84,12 +92,16 @@ fun CountTokensSafe(enc: tiktoken.BpeEncoder, text: String) -> I64 ! AgentError 
 
 /// Truncates `text` to at most `maxTokens` ordinary tokens on a valid UTF-8 boundary.
 fun TruncateTokensSafe(enc: tiktoken.BpeEncoder, text: String, maxTokens: I64) -> String ! AgentError {
-	if maxTokens <= 0 || text.Len() == 0 { return .Ok("") }
+	if maxTokens <= 0 || text.Len() == 0 {
+		return .Ok("")
+	}
 	let toks = match enc.EncodeOrdinary(text) {
 		.Ok(t) => t
 		.Err(e) => return .Err(AgentError.WithDetail(.Memory, "token encode failed", e.ToString()))
 	}
-	if toks.Len() <= maxTokens { return .Ok(text) }
+	if toks.Len() <= maxTokens {
+		return .Ok(text)
+	}
 	let clipped = List[U32].WithCapacity(maxTokens)
 	var i: I64 = 0
 	for i < maxTokens {
@@ -102,7 +114,9 @@ fun TruncateTokensSafe(enc: tiktoken.BpeEncoder, text: String, maxTokens: I64) -
 	}
 	let bs = raw.AsSlice()
 	let validLen = ValidUtf8PrefixLen(bs)
-	if validLen == 0 { return .Ok("") }
+	if validLen == 0 {
+		return .Ok("")
+	}
 	.Ok(String.FromBytes(bs[0..validLen]))
 }
 
@@ -258,7 +272,9 @@ def RagMemory {
 	/// Recalls top-K documents and joins them within the `maxTokens` context budget.
 	pub fun RecallContext(self, queryVec: Slice[F32]) -> String ! AgentError {
 		let docs = try self.RecallDocs(queryVec)
-		if docs.Len() == 0 { return .Ok("") }
+		if docs.Len() == 0 {
+			return .Ok("")
+		}
 		let sb = StringBuilder.New()
 		var usedTokens: I64 = 0
 		var i: I64 = 0
@@ -270,7 +286,9 @@ def RagMemory {
 			}
 			let sep = if sb.Len() > 0 { "\n\n" } else { "" }
 			let sepTokens: I64 = if sep.Len() > 0 { 1 } else { 0 }
-			if usedTokens + sepTokens >= self.maxTokens { break }
+			if usedTokens + sepTokens >= self.maxTokens {
+				break
+			}
 			let remaining = self.maxTokens - usedTokens - sepTokens
 			if doc.tokens <= remaining {
 				if sep.Len() > 0 {

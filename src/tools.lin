@@ -54,7 +54,11 @@ fun FormatSchemaErrors(res: json_schema.ValidationResult) -> String {
 			sb.Append("; ")
 		}
 		let e = errs[i]
-		let path = if e.instancePath.Len() == 0 { "/" } else { e.instancePath }
+		let path = if e.instancePath.Len() == 0 {
+			"/"
+		} else {
+			e.instancePath
+		}
 		sb.Append(path)
 		sb.Append(": ")
 		sb.Append(e.keyword)
@@ -65,7 +69,9 @@ fun FormatSchemaErrors(res: json_schema.ValidationResult) -> String {
 		}
 		i += 1
 	}
-	if errs.Len() == 0 { return "arguments do not match schema" }
+	if errs.Len() == 0 {
+		return "arguments do not match schema"
+	}
 	sb.Build()
 }
 
@@ -93,7 +99,11 @@ def ToolRegistry {
 		if spec.riskLevel < 0 {
 			return .Err(AgentError.New(.ToolArgsInvalid, "riskLevel must be >= 0"))
 		}
-		let schemaText = if spec.schemaJson.Trim().Len() == 0 { "{\"type\":\"object\"}" } else { spec.schemaJson }
+		let schemaText = if spec.schemaJson.Trim().Len() == 0 {
+			#"{"type":"object"}"#
+		} else {
+			spec.schemaJson
+		}
 		let compiled = match json_schema.Compile(schemaText) {
 			.Ok(c) => c
 			.Err(e) => return .Err(AgentError.WithDetail(.ToolArgsInvalid, "invalid schema for tool '" + spec.name + "'", e.ToString()))
@@ -186,7 +196,11 @@ def ToolRegistry {
 		if argsJson.Len() > maxArgsBytes {
 			return .Err(AgentError.New(.LimitExceeded, "tool arguments exceed maxArgsBytes"))
 		}
-		let effectiveArgs = if argsJson.Trim().Len() == 0 { "{}" } else { argsJson }
+		let effectiveArgs = if argsJson.Trim().Len() == 0 {
+			"{}"
+		} else {
+			argsJson
+		}
 		let validation = match json_schema.ValidateJson(entry.compiled, effectiveArgs) {
 			.Ok(r) => r
 			.Err(e) => {
@@ -194,7 +208,11 @@ def ToolRegistry {
 			}
 		}
 		if !validation.valid {
-			return .Err(AgentError.WithDetail(.ToolArgsInvalid, "arguments rejected for tool '" + name + "'", FormatSchemaErrors(validation)))
+			return .Err(AgentError.WithDetail(
+				.ToolArgsInvalid,
+				"arguments rejected for tool '" + name + "'",
+				FormatSchemaErrors(validation),
+			))
 		}
 		let fn = entry.fn
 		let recovered = recover { fn(effectiveArgs) }
@@ -230,7 +248,7 @@ pub struct McpToolBridge {
 	pub maxTools: I64 = 128
 }
 
-fun ExtractToolsArray(root: json.JsonValue) -> List[json.JsonValue] ! AgentError {
+fun ExtractToolsArray(root: json.Value) -> List[json.Value] ! AgentError {
 	match root {
 		.Obj(m) => {
 			if let .Some(resVal) = m.Get("result") {
@@ -288,7 +306,7 @@ def McpToolBridge {
 					}
 					let schemaJson = match tm.Get("inputSchema") {
 						.Some(sv) => sv.Stringify()
-						.None => "{\"type\":\"object\"}"
+						.None => #"{"type":"object"}"#
 					}
 					specs.Push(ToolSpec{
 						name: name
@@ -306,7 +324,11 @@ def McpToolBridge {
 
 	/// Builds a JSON-RPC `tools/call` request from a tool name and JSON arguments string.
 	pub fun BuildCallToolRequest(self, name: String, argsJson: String) -> String ! AgentError {
-		let effective = if argsJson.Trim().Len() == 0 { "{}" } else { argsJson }
+		let effective = if argsJson.Trim().Len() == 0 {
+			"{}"
+		} else {
+			argsJson
+		}
 		let argsVal = match json.Parse(effective) {
 			.Ok(v) => v
 			.Err(e) => return .Err(AgentError.WithDetail(.ToolArgsInvalid, "invalid MCP tool call arguments", e.ToString()))
@@ -372,7 +394,12 @@ def McpToolBridge {
 	}
 
 	/// Registers parsed `ToolSpec` items into `registry` using a caller-provided invoker.
-	pub fun RegisterSpecs(self, registry: ToolRegistry, specs: List[ToolSpec], invoker: (String, String) -> String ! AgentError) -> I64 ! AgentError {
+	pub fun RegisterSpecs(
+		self,
+		registry: ToolRegistry,
+		specs: List[ToolSpec],
+		invoker: (String, String) -> String ! AgentError,
+	) -> I64 ! AgentError {
 		if specs.Len() > self.maxTools {
 			return .Err(AgentError.New(.LimitExceeded, "MCP tool count exceeds bridge maxTools"))
 		}
@@ -387,7 +414,12 @@ def McpToolBridge {
 	}
 
 	/// Registers tools from a raw MCP `tools/list` response and routes calls via `transport`.
-	pub fun RegisterWithTransport(self, registry: ToolRegistry, rawToolsListResponse: String, transport: (String) -> String ! AgentError) -> I64 ! AgentError {
+	pub fun RegisterWithTransport(
+		self,
+		registry: ToolRegistry,
+		rawToolsListResponse: String,
+		transport: (String) -> String ! AgentError,
+	) -> I64 ! AgentError {
 		let specs = try McpToolBridge.ParseToolsList(rawToolsListResponse)
 		let bridge = self
 		self.RegisterSpecs(registry, specs, (name: String, argsJson: String) => {

@@ -18,7 +18,13 @@ def KvBackedMemory {
 	}
 
 	/// Opens or creates a `kv`-backed memory store at `path` with explicit limits.
-	pub fun OpenWithLimits(path: String, dim: I64, topK: I64, maxTokens: I64, limits: MemoryLimits) -> KvBackedMemory ! AgentError {
+	pub fun OpenWithLimits(
+		path: String,
+		dim: I64,
+		topK: I64,
+		maxTokens: I64,
+		limits: MemoryLimits,
+	) -> KvBackedMemory ! AgentError {
 		let memory = try RagMemory.NewWithLimits(dim, topK, maxTokens, limits)
 		let store = match kv.Open(path) {
 			.Ok(s) => s
@@ -54,7 +60,9 @@ def KvBackedMemory {
 	/// Recalls top-K document IDs via vectors, loads persisted text from `kv`, and trims to `maxTokens`.
 	pub fun RecallContext(self, queryVec: Slice[F32]) -> String ! AgentError {
 		let docs = try self.memory.RecallDocs(queryVec)
-		if docs.Len() == 0 { return .Ok("") }
+		if docs.Len() == 0 {
+			return .Ok("")
+		}
 		let sb = StringBuilder.New()
 		let maxTokens = self.memory.MaxTokens()
 		var usedTokens: I64 = 0
@@ -72,7 +80,9 @@ def KvBackedMemory {
 			let tokCount = try self.memory.CountTokens(text)
 			let sep = if sb.Len() > 0 { "\n\n" } else { "" }
 			let sepTokens: I64 = if sep.Len() > 0 { 1 } else { 0 }
-			if usedTokens + sepTokens >= maxTokens { break }
+			if usedTokens + sepTokens >= maxTokens {
+				break
+			}
 			let remaining = maxTokens - usedTokens - sepTokens
 			if tokCount <= remaining {
 				if sep.Len() > 0 {

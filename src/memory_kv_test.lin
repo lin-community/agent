@@ -7,7 +7,10 @@ import std.time
 @Test
 fun TestKvBackedMemoryPersistence(t: ^testing.Test) {
 	let root = t.TempDir()
-	let storePath = path.Path.New(root).Join("rag-mem-" + time.NowNanos().ToString() + ".kv").ToString()
+	let storePath = path.Path
+		.New(root)
+		.Join("rag-mem-" + time.NowNanos().ToString() + ".kv")
+		.ToString()
 	var mem = match KvBackedMemory.Open(storePath, 4, 2, 64) {
 		.Ok(m) => m
 		.Err(e) => {

@@ -139,12 +139,17 @@ def AgentBudgets {
 /// Validates a tool or workflow identifier: 1..128 bytes of `[A-Za-z0-9_.-]`.
 fun IsValidAgentName(name: String) -> Bool {
 	let n = name.Len()
-	if n < 1 || n > 128 { return false }
+	if n < 1 || n > 128 {
+		return false
+	}
 	var i: I64 = 0
 	for i < n {
 		let b = name.ByteAt(i)
-		let ok = b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'_' || b == b'.' || b == b'-'
-		if !ok { return false }
+		let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') ||
+			b == b'_' || b == b'.' || b == b'-'
+		if !ok {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -152,14 +157,20 @@ fun IsValidAgentName(name: String) -> Bool {
 
 /// Truncates `s` to at most `maxBytes` bytes without splitting a UTF-8 code point.
 fun ClipUtf8Bytes(s: String, maxBytes: I64) -> String {
-	if maxBytes <= 0 { return "" }
+	if maxBytes <= 0 {
+		return ""
+	}
 	let raw = s.Bytes()
-	if raw.Len() <= maxBytes { return s }
+	if raw.Len() <= maxBytes {
+		return s
+	}
 	var end = maxBytes
-	for end > 0 && raw[end] & 0xC0u8 == 0x80u8 {
+	for end > 0 && (raw[end] & 0xC0u8) == 0x80u8 {
 		end -= 1
 	}
-	if end == 0 { return "" }
+	if end == 0 {
+		return ""
+	}
 	String.FromBytes(raw[0..end])
 }
 
@@ -182,8 +193,8 @@ fun UnlockAgent(sem: Channel[Bool]) {
 
 const MAX_JSON_CONVERT_DEPTH: I64 = 32
 
-/// Converts a `std.json.JsonValue` into an `expr.ExprValue` with bounded recursion depth.
-fun JsonToExprValue(v: json.JsonValue, depth: I64) -> expr.ExprValue ! AgentError {
+/// Converts a `std.json.Value` into an `expr.ExprValue` with bounded recursion depth.
+fun JsonToExprValue(v: json.Value, depth: I64) -> expr.ExprValue ! AgentError {
 	if depth > MAX_JSON_CONVERT_DEPTH {
 		return .Err(AgentError.New(.LimitExceeded, "JSON arguments exceed max nesting depth"))
 	}

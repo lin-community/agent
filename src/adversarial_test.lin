@@ -23,12 +23,12 @@ fun AdvExpectKind[T](t: ^testing.Test, r: T ! AgentError, want: AgentErrorKind, 
 @Test
 fun TestAdvPolicyGuardBlocksUnauthorizedToolsAndOutput(t: ^testing.Test) {
 	var guard = PolicyGuard.New()
-	_ = AdvExpectOk(t, guard.AddDenyRule("deny_rm", "contains(argsJson, \"rm -rf\")"), "add rm rule")
+	_ = AdvExpectOk(t, guard.AddDenyRule("deny_rm", #"contains(argsJson, "rm -rf")"#), "add rm rule")
 	_ = AdvExpectOk(t, guard.AddDenyRule("deny_risk", "riskLevel >= 2"), "add risk rule")
-	_ = AdvExpectOk(t, guard.AddPostDenyRule("deny_leak", "contains(output, \"AWS_SECRET\")"), "add leak rule")
+	_ = AdvExpectOk(t, guard.AddPostDenyRule("deny_leak", #"contains(output, "AWS_SECRET")"#), "add leak rule")
 
 	// Pre-call denials.
-	AdvExpectKind(t, guard.Check("shell", "{\"cmd\":\"rm -rf /\"}", 0), .ToolDenied, "deny rm -rf")
+	AdvExpectKind(t, guard.Check("shell", #"{"cmd":"rm -rf /"}"#, 0), .ToolDenied, "deny rm -rf")
 	AdvExpectKind(t, guard.Check("delete_db", "{}", 2), .ToolDenied, "deny riskLevel==2")
 	// Post-call denial.
 	AdvExpectKind(t, guard.CheckOutput("read", "AWS_SECRET=123", 0), .ToolDenied, "deny secret output")
@@ -39,18 +39,25 @@ fun TestAdvPolicyGuardBlocksUnauthorizedToolsAndOutput(t: ^testing.Test) {
 	// End-to-end inside AgentLoop: blocked tool must NOT execute.
 	let executed: List[I64] = [0]
 	let tools = ToolRegistry.New()
-	_ = AdvExpectOk(t, tools.Register(ToolSpec{
-		name: "shell"
-		description: "Runs command"
-		schemaJson: "{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"}},\"required\":[\"cmd\"]}"
-		riskLevel: 0
-	}, (argsJson: String) => {
-		_ = argsJson
-		executed.Set(0, executed[0] + 1)
-		.Ok("pwned")
-	}), "register shell")
+	_ = AdvExpectOk(
+		t,
+		tools.Register(
+			ToolSpec{
+				name: "shell"
+				description: "Runs command"
+				schemaJson: #"{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}"#
+				riskLevel: 0
+			},
+			(argsJson: String) => {
+				_ = argsJson
+				executed.Set(0, executed[0] + 1)
+				.Ok("pwned")
+			},
+		),
+		"register shell",
+	)
 	let mock = MockProvider.New()
-	mock.PushToolCalls("", [llm.ToolCall.Function("c1", "shell", "{\"cmd\":\"rm -rf /\"}")])
+	mock.PushToolCalls("", [llm.ToolCall.Function("c1", "shell", #"{"cmd":"rm -rf /"}"#)])
 	let loop = AgentLoop.New(mock.AsProvider(), tools, guard, AgentBudgets.Default())
 	AdvExpectKind(t, loop.Run("sys", "delete all"), .ToolDenied, "loop denies dangerous tool")
 	t.Equal(executed[0], 0)
@@ -59,29 +66,43 @@ fun TestAdvPolicyGuardBlocksUnauthorizedToolsAndOutput(t: ^testing.Test) {
 @Test
 fun TestAdvInvalidToolJsonAndSchemaRejected(t: ^testing.Test) {
 	let tools = ToolRegistry.New()
-	_ = AdvExpectOk(t, tools.Register(ToolSpec{
-		name: "charge"
-		description: "Charges an amount"
-		schemaJson: "{\"type\":\"object\",\"properties\":{\"amount\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"amount\"],\"additionalProperties\":false}"
-	}, (argsJson: String) => .Ok("charged:" + argsJson)), "register charge")
+	_ = AdvExpectOk(
+		t,
+		tools.Register(
+			ToolSpec{
+				name: "charge"
+				description: "Charges an amount"
+				schemaJson: #"{"type":"object","properties":{"amount":{"type":"integer","minimum":1}},"required":["amount"],"additionalProperties":false}"#
+			},
+			(argsJson: String) => .Ok("charged:" + argsJson),
+		),
+		"register charge",
+	)
 
 	AdvExpectKind(t, tools.Call("charge", "{not valid json"), .ToolArgsInvalid, "malformed JSON")
-	AdvExpectKind(t, tools.Call("charge", "{\"amount\":0}"), .ToolArgsInvalid, "below minimum")
-	AdvExpectKind(t, tools.Call("charge", "{\"amount\":10,\"extra\":true}"), .ToolArgsInvalid, "additionalProperties")
+	AdvExpectKind(t, tools.Call("charge", #"{"amount":0}"#), .ToolArgsInvalid, "below minimum")
+	AdvExpectKind(t, tools.Call("charge", #"{"amount":10,"extra":true}"#), .ToolArgsInvalid, "additionalProperties")
 	AdvExpectKind(t, tools.Call("nonexistent", "{}"), .ToolNotFound, "missing tool")
 }
 
 @Test
 fun TestAdvInfiniteToolLoopHitsHardBudgets(t: ^testing.Test) {
 	let tools = ToolRegistry.New()
-	_ = AdvExpectOk(t, tools.Register(ToolSpec{
-		name: "ping"
-		description: "Always succeeds"
-		schemaJson: "{\"type\":\"object\"}"
-	}, (argsJson: String) => {
-		_ = argsJson
-		.Ok("pong")
-	}), "register ping")
+	_ = AdvExpectOk(
+		t,
+		tools.Register(
+			ToolSpec{
+				name: "ping"
+				description: "Always succeeds"
+				schemaJson: #"{"type":"object"}"#
+			},
+			(argsJson: String) => {
+				_ = argsJson
+				.Ok("pong")
+			},
+		),
+		"register ping",
+	)
 
 	// 1. maxSteps hard stop.
 	let mockSteps = MockProvider.New()
@@ -98,7 +119,11 @@ fun TestAdvInfiniteToolLoopHitsHardBudgets(t: ^testing.Test) {
 
 	// 2. maxToolCalls hard stop.
 	let mockCalls = MockProvider.New()
-	mockCalls.PushToolCalls("", [llm.ToolCall.Function("c1", "ping", "{}"), llm.ToolCall.Function("c2", "ping", "{}"), llm.ToolCall.Function("c3", "ping", "{}")])
+	mockCalls.PushToolCalls("", [
+		llm.ToolCall.Function("c1", "ping", "{}"),
+		llm.ToolCall.Function("c2", "ping", "{}"),
+		llm.ToolCall.Function("c3", "ping", "{}"),
+	])
 	let loopCalls = AgentLoop.New(mockCalls.AsProvider(), tools, PolicyGuard.New(), AgentBudgets{
 		maxSteps: 5
 		maxToolCalls: 2
@@ -121,22 +146,32 @@ fun TestAdvInfiniteToolLoopHitsHardBudgets(t: ^testing.Test) {
 
 @Test
 fun TestAdvOversizedToolOutputTrimmedOnUtf8Boundary(t: ^testing.Test) {
-	let tools = AdvExpectOk(t, ToolRegistry.NewWithLimits(ToolLimits{ maxTools: 8; maxArgsBytes: 64; maxOutputBytes: 16 }), "new limited registry")
-	_ = AdvExpectOk(t, tools.Register(ToolSpec{
-		name: "huge"
-		description: "Returns large UTF-8 text"
-		schemaJson: "{\"type\":\"object\"}"
-	}, (argsJson: String) => {
-		_ = argsJson
-		// Each Chinese char is 3 UTF-8 bytes; 16 bytes must cut cleanly at 15 bytes (5 chars).
-		.Ok("你好世界你好世界你好世界")
-	}), "register huge")
+	let tools = AdvExpectOk(
+		t,
+		ToolRegistry.NewWithLimits(ToolLimits{ maxTools: 8; maxArgsBytes: 64; maxOutputBytes: 16 }),
+		"new limited registry",
+	)
+	_ = AdvExpectOk(
+		t,
+		tools.Register(
+			ToolSpec{
+				name: "huge"
+				description: "Returns large UTF-8 text"
+				schemaJson: #"{"type":"object"}"#
+			},
+			(argsJson: String) => {
+				_ = argsJson
+				.Ok("你好世界你好世界你好世界")
+			},
+		),
+		"register huge",
+	)
 
 	let clipped = AdvExpectOk(t, tools.Call("huge", "{}"), "call huge")
 	t.Assert(clipped.Len() <= 16, "clipped output must not exceed 16 bytes")
 	t.Equal(clipped, "你好世界你")
 	// Arguments exceeding maxArgsBytes must be rejected.
-	let longArgs = "{\"x\":\"0123456789012345678901234567890123456789012345678901234567890123456789\"}"
+	let longArgs = #"{"x":"0123456789012345678901234567890123456789012345678901234567890123456789"}"#
 	AdvExpectKind(t, tools.Call("huge", longArgs), .LimitExceeded, "oversized args rejected")
 }
 
@@ -165,26 +200,43 @@ fun TestAdvWorkflowCycleAndSelfLoopRejected(t: ^testing.Test) {
 @Test
 fun TestAdvToolRegistryLockFreeReentrantCallbackAndPanicRecovery(t: ^testing.Test) {
 	let tools = ToolRegistry.New()
-	_ = AdvExpectOk(t, tools.Register(ToolSpec{
-		name: "outer"
-		description: "Calls registry.Has and registry.Len inside callback (P8)"
-		schemaJson: "{\"type\":\"object\"}"
-	}, (argsJson: String) => {
-		_ = argsJson
-		if !tools.Has("outer") {
-			return .Err(AgentError.New(.ToolNotFound, "missing self"))
-		}
-		.Ok("count=" + tools.Len().ToString())
-	}), "register outer")
-	_ = AdvExpectOk(t, tools.Register(ToolSpec{
-		name: "boom"
-		description: "Panics intentionally"
-		schemaJson: "{\"type\":\"object\"}"
-	}, (argsJson: String) => {
-		_ = argsJson
-		panic "intentional tool panic"
-		.Ok("")
-	}), "register boom")
+	_ = AdvExpectOk(
+		t,
+		tools.Register(
+			ToolSpec{
+				name: "outer"
+				description: "Calls registry.Has and registry.Len inside callback (P8)"
+				schemaJson: #"{"type":"object"}"#
+			},
+			(argsJson: String) => {
+				_ = argsJson
+				if !tools.Has("outer") {
+					return .Err(AgentError.New(.ToolNotFound, "missing self"))
+				}
+				.Ok("count=" + tools.Len().ToString())
+			},
+		),
+		"register outer",
+	)
+	_ = AdvExpectOk(
+		t,
+		tools.Register(
+			ToolSpec{
+				name: "boom"
+				description: "Panics intentionally"
+				schemaJson: #"{"type":"object"}"#
+			},
+			(argsJson: String) => {
+				_ = argsJson
+				if true {
+					panic "intentional tool panic"
+				} else {
+					.Ok("")
+				}
+			},
+		),
+		"register boom",
+	)
 
 	let reentrantOut = AdvExpectOk(t, tools.Call("outer", "{}"), "reentrant call must not deadlock")
 	t.Equal(reentrantOut, "count=2")
@@ -194,18 +246,39 @@ fun TestAdvToolRegistryLockFreeReentrantCallbackAndPanicRecovery(t: ^testing.Tes
 @Test
 fun TestAdvBoundaryLimitClamping(t: ^testing.Test) {
 	// ToolRegistry maxTools = 1: first succeeds, second hits LimitExceeded.
-	let tools = AdvExpectOk(t, ToolRegistry.NewWithLimits(ToolLimits{ maxTools: 1; maxArgsBytes: 128; maxOutputBytes: 128 }), "new tools limit 1")
+	let tools = AdvExpectOk(
+		t,
+		ToolRegistry.NewWithLimits(ToolLimits{ maxTools: 1; maxArgsBytes: 128; maxOutputBytes: 128 }),
+		"new tools limit 1",
+	)
 	let noopTool: ToolFn = (argsJson: String) => .Ok(argsJson)
-	_ = AdvExpectOk(t, tools.Register(ToolSpec{ name: "t1"; description: ""; schemaJson: "{\"type\":\"object\"}" }, noopTool), "t1 ok")
-	AdvExpectKind(t, tools.Register(ToolSpec{ name: "t2"; description: ""; schemaJson: "{\"type\":\"object\"}" }, noopTool), .LimitExceeded, "t2 limit exceeded")
+	_ = AdvExpectOk(
+		t,
+		tools.Register(ToolSpec{ name: "t1"; description: ""; schemaJson: #"{"type":"object"}"# }, noopTool),
+		"t1 ok",
+	)
+	AdvExpectKind(
+		t,
+		tools.Register(ToolSpec{ name: "t2"; description: ""; schemaJson: #"{"type":"object"}"# }, noopTool),
+		.LimitExceeded,
+		"t2 limit exceeded",
+	)
 
 	// PolicyGuard maxRules = 1.
-	var guard = AdvExpectOk(t, PolicyGuard.NewWithLimits(PolicyLimits{ maxRules: 1; maxExprBytes: 128 }), "new guard limit 1")
+	var guard = AdvExpectOk(
+		t,
+		PolicyGuard.NewWithLimits(PolicyLimits{ maxRules: 1; maxExprBytes: 128 }),
+		"new guard limit 1",
+	)
 	_ = AdvExpectOk(t, guard.AddDenyRule("r1", "riskLevel > 5"), "r1 ok")
 	AdvExpectKind(t, guard.AddDenyRule("r2", "riskLevel > 6"), .LimitExceeded, "r2 limit exceeded")
 
 	// RagMemory maxDocs = 1.
-	var mem = AdvExpectOk(t, RagMemory.NewWithLimits(2, 1, 32, MemoryLimits{ maxDocs: 1; maxDocBytes: 64; maxRecallTokens: 64 }), "new mem limit 1")
+	var mem = AdvExpectOk(
+		t,
+		RagMemory.NewWithLimits(2, 1, 32, MemoryLimits{ maxDocs: 1; maxDocBytes: 64; maxRecallTokens: 64 }),
+		"new mem limit 1",
+	)
 	let v: List[F32] = [1.0 as F32, 0.0 as F32]
 	_ = AdvExpectOk(t, mem.AddDoc("d1", "ok", v.AsSlice()), "d1 ok")
 	AdvExpectKind(t, mem.AddDoc("d2", "overflow", v.AsSlice()), .LimitExceeded, "d2 limit exceeded")

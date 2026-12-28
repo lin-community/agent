@@ -39,19 +39,22 @@ fun StressAgentWorker(tools: ToolRegistry, guard: PolicyGuard, mock: MockProvide
 @Test
 fun TestStressConcurrentAgentLoopsRace(t: ^testing.Test) {
 	let tools = ToolRegistry.New()
-	match tools.Register(ToolSpec{
-		name: "noop"
-		description: "No-op tool"
-		schemaJson: "{\"type\":\"object\"}"
-	}, (argsJson: String) => {
-		_ = argsJson
-		.Ok("ok")
-	}) {
+	match tools.Register(
+		ToolSpec{
+			name: "noop"
+			description: "No-op tool"
+			schemaJson: #"{"type":"object"}"#
+		},
+		(argsJson: String) => {
+			_ = argsJson
+			.Ok("ok")
+		},
+	) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("register failed: " + e.ToString())
 	}
 	var guard = PolicyGuard.New()
-	match guard.AddDenyRule("no_admin", "toolName == \"admin\" || riskLevel >= 5") {
+	match guard.AddDenyRule("no_admin", #"toolName == "admin" || riskLevel >= 5"#) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("guard add failed: " + e.ToString())
 	}
@@ -87,7 +90,8 @@ fun TestStressRagMemory500DocsRecallAndTrim(t: ^testing.Test) {
 	var i: I64 = 0
 	for i < 500 {
 		let v = StressMakeVec(dim, i)
-		let text = "Document number " + i.ToString() + " explains pure Lin systems programming and safe agent orchestration."
+		let text = "Document number " + i.ToString() +
+			" explains pure Lin systems programming and safe agent orchestration."
 		match mem.AddDoc("doc_" + i.ToString(), text, v.AsSlice()) {
 			.Ok(_) => {}
 			.Err(e) => t.Fail("add doc failed: " + e.ToString())

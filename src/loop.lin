@@ -75,7 +75,12 @@ fun LoopCountTokens(encoderOpt: ?tiktoken.BpeEncoder, text: String) -> I64 ! Age
 	}
 }
 
-fun LoopClipToolOutput(encoderOpt: ?tiktoken.BpeEncoder, raw: String, maxBytes: I64, maxTokens: I64) -> String ! AgentError {
+fun LoopClipToolOutput(
+	encoderOpt: ?tiktoken.BpeEncoder,
+	raw: String,
+	maxBytes: I64,
+	maxTokens: I64,
+) -> String ! AgentError {
 	let byBytes = ClipUtf8Bytes(raw, maxBytes)
 	match encoderOpt {
 		.Some(enc) => TruncateTokensSafe(enc, byBytes, maxTokens)
@@ -83,7 +88,12 @@ fun LoopClipToolOutput(encoderOpt: ?tiktoken.BpeEncoder, raw: String, maxBytes: 
 	}
 }
 
-fun CallProviderWithResilience(provider: ModelProvider, req: llm.ChatRequest, policy: resilience.RetryPolicy, breaker: resilience.CircuitBreaker) -> llm.ChatResponse ! AgentError {
+fun CallProviderWithResilience(
+	provider: ModelProvider,
+	req: llm.ChatRequest,
+	policy: resilience.RetryPolicy,
+	breaker: resilience.CircuitBreaker,
+) -> llm.ChatResponse ! AgentError {
 	var rng = rand.Rng.FromSeed(1337 as U64)
 	var attempt: I64 = 1
 	var elapsedMs: I64 = 0
@@ -101,10 +111,16 @@ fun CallProviderWithResilience(provider: ModelProvider, req: llm.ChatRequest, po
 			.Err(err) => {
 				breaker.RecordFailure()
 				lastErr = err
-				if err.kind != .Provider || err.detail == "non_retryable" { return .Err(err) }
-				if !policy.ShouldRetry(attempt, elapsedMs) { return .Err(err) }
+				if err.kind != .Provider || err.detail == "non_retryable" {
+					return .Err(err)
+				}
+				if !policy.ShouldRetry(attempt, elapsedMs) {
+					return .Err(err)
+				}
 				let delay = policy.NextDelayMs(attempt, var rng)
-				if delay > policy.maxElapsedMs - elapsedMs { return .Err(err) }
+				if delay > policy.maxElapsedMs - elapsedMs {
+					return .Err(err)
+				}
 				elapsedMs += delay
 				attempt += 1
 			}
@@ -129,7 +145,13 @@ def AgentLoop {
 	}
 
 	/// Creates an `AgentLoop` validating `budgets` and `opts`.
-	pub fun NewWithOptions(provider: ModelProvider, tools: ToolRegistry, guard: PolicyGuard, budgets: AgentBudgets, opts: AgentOptions) -> AgentLoop ! AgentError {
+	pub fun NewWithOptions(
+		provider: ModelProvider,
+		tools: ToolRegistry,
+		guard: PolicyGuard,
+		budgets: AgentBudgets,
+		opts: AgentOptions,
+	) -> AgentLoop ! AgentError {
 		try budgets.Validate()
 		if opts.model.Len() == 0 {
 			return .Err(AgentError.New(.LimitExceeded, "model name must not be empty"))
@@ -161,7 +183,12 @@ def AgentLoop {
 	}
 
 	/// Runs the ReAct loop with an optional pre-recalled RAG `memoryContext`.
-	pub fun RunWithContext(self, systemPrompt: String, userPrompt: String, memoryContext: String) -> AgentResult ! AgentError {
+	pub fun RunWithContext(
+		self,
+		systemPrompt: String,
+		userPrompt: String,
+		memoryContext: String,
+	) -> AgentResult ! AgentError {
 		try self.budgets.Validate()
 		let effectiveSystem = if memoryContext.Len() > 0 {
 			if systemPrompt.Len() > 0 {
@@ -271,7 +298,12 @@ def AgentLoop {
 				try self.guard.Check(spec.name, argsJson, spec.riskLevel)
 				let rawOut = try self.tools.Call(spec.name, argsJson)
 				try self.guard.CheckOutput(spec.name, rawOut, spec.riskLevel)
-				let clippedOut = try LoopClipToolOutput(self.encoder, rawOut, self.opts.maxToolOutputBytes, self.opts.maxToolOutputTokens)
+				let clippedOut = try LoopClipToolOutput(
+					self.encoder,
+					rawOut,
+					self.opts.maxToolOutputBytes,
+					self.opts.maxToolOutputTokens,
+				)
 				let toolTokens = try LoopCountTokens(self.encoder, clippedOut)
 				totalTokens += toolTokens
 				if totalTokens > self.budgets.maxTotalTokens {

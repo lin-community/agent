@@ -87,7 +87,11 @@ fun EvalRuleList(rules: List[CompiledRule], env: expr.Env, phase: String) -> Uni
 		let val = match rule.program.Eval(env) {
 			.Ok(v) => v
 			.Err(e) => {
-				return .Err(AgentError.WithDetail(.ToolDenied, "policy rule '" + rule.name + "' failed during " + phase + " check", e.ToString()))
+				return .Err(AgentError.WithDetail(
+					.ToolDenied,
+					"policy rule '" + rule.name + "' failed during " + phase + " check",
+					e.ToString(),
+				))
 			}
 		}
 		match val {
@@ -141,14 +145,18 @@ def PolicyGuard {
 
 	/// Evaluates all pre-call deny rules (fail-closed on rule evaluation error).
 	pub fun Check(self, toolName: String, argsJson: String, riskLevel: I64) -> Unit ! AgentError {
-		if self.preDenyRules.Len() == 0 { return .Ok(.()) }
+		if self.preDenyRules.Len() == 0 {
+			return .Ok(.())
+		}
 		let env = try BuildPreEnv(toolName, argsJson, riskLevel)
 		EvalRuleList(self.preDenyRules, env, "pre")
 	}
 
 	/// Evaluates all post-call deny rules against tool output (fail-closed).
 	pub fun CheckOutput(self, toolName: String, output: String, riskLevel: I64) -> Unit ! AgentError {
-		if self.postDenyRules.Len() == 0 { return .Ok(.()) }
+		if self.postDenyRules.Len() == 0 {
+			return .Ok(.())
+		}
 		let env = BuildPostEnv(toolName, output, riskLevel)
 		EvalRuleList(self.postDenyRules, env, "post")
 	}
