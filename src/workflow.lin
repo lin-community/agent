@@ -317,6 +317,86 @@ struct WorkflowNode {
 	approvalReason: String
 }
 
+fun RunSingleParallelBranch(node: WorkflowNode, initialState: WorkflowState) -> ParallelBranchResult {
+	let nodeId = node.id
+	let handler = node.handler
+	var branchState = CloneWorkflowState(initialState)
+	branchState.currentNode = nodeId
+	branchState.steps += 1
+	branchState.trace.Push(nodeId)
+	match handler(branchState) {
+		.Ok(outcome) => {
+			let outSt = match outcome {
+				.Next(s) => s
+				.Done(s) => s
+				.Pause(s, reason) => {
+					var ps = CloneWorkflowState(s)
+					ps.paused = true
+					ps.pauseReason = reason
+					ps.resumeNode = nodeId
+					ps
+				}
+			}
+			ParallelBranchResult{
+				nodeId: nodeId
+				ok: true
+				state: outSt
+				error: .None
+			}
+		}
+		.Err(e) => ParallelBranchResult{
+			nodeId: nodeId
+			ok: false
+			state: branchState
+			error: .Some(e)
+		}
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun RunParallelBatch(
+	nodes: List[WorkflowNode],
+	targetIdxs: List[I64],
+	offset: I64,
+	batch: I64,
+	initialState: WorkflowState,
+) -> List[ParallelBranchResult] {
+	let tasks: List[Task[ParallelBranchResult]] = []
+	var bi: I64 = 0
+	for bi < batch {
+		let node = nodes[targetIdxs[offset + bi]]
+		let st = initialState
+		let task = spawn { RunSingleParallelBranch(node, st) }
+		tasks.Push(task)
+		bi += 1
+	}
+	let out: List[ParallelBranchResult] = []
+	bi = 0
+	for bi < tasks.Len() {
+		out.Push(tasks[bi].Join())
+		bi += 1
+	}
+	out
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun RunParallelBatch(
+	nodes: List[WorkflowNode],
+	targetIdxs: List[I64],
+	offset: I64,
+	batch: I64,
+	initialState: WorkflowState,
+) -> List[ParallelBranchResult] {
+	let out: List[ParallelBranchResult] = []
+	var bi: I64 = 0
+	for bi < batch {
+		let node = nodes[targetIdxs[offset + bi]]
+		out.Push(RunSingleParallelBranch(node, initialState))
+		bi += 1
+	}
+	out
+}
+
 /// Directed acyclic workflow graph stored in a flat arena (P2).
 pub struct WorkflowGraph {
 	limits: WorkflowLimits
@@ -645,52 +725,11 @@ def WorkflowGraph {
 		for offset < total {
 			let remaining = total - offset
 			let batch = if remaining < maxC { remaining } else { maxC }
-			let tasks: List[Task[ParallelBranchResult]] = []
-			var bi: I64 = 0
-			for bi < batch {
-				let node = self.nodes[targetIdxs[offset + bi]]
-				let nodeId = node.id
-				let handler = node.handler
-				var branchState = CloneWorkflowState(initialState)
-				branchState.currentNode = nodeId
-				branchState.steps += 1
-				branchState.trace.Push(nodeId)
-				let task = spawn {
-					match handler(branchState) {
-						.Ok(outcome) => {
-							let outSt = match outcome {
-								.Next(s) => s
-								.Done(s) => s
-								.Pause(s, reason) => {
-									var ps = CloneWorkflowState(s)
-									ps.paused = true
-									ps.pauseReason = reason
-									ps.resumeNode = nodeId
-									ps
-								}
-							}
-							ParallelBranchResult{
-								nodeId: nodeId
-								ok: true
-								state: outSt
-								error: .None
-							}
-						}
-						.Err(e) => ParallelBranchResult{
-							nodeId: nodeId
-							ok: false
-							state: branchState
-							error: .Some(e)
-						}
-					}
-				}
-				tasks.Push(task)
-				bi += 1
-			}
 			// Always join every spawned task before checking FailFast so no task outlives the call.
-			bi = 0
-			for bi < tasks.Len() {
-				let res = tasks[bi].Join()
+			let batchResults = RunParallelBatch(self.nodes, targetIdxs, offset, batch, initialState)
+			var bi: I64 = 0
+			for bi < batchResults.Len() {
+				let res = batchResults[bi]
 				branches.Push(res)
 				if !res.ok {
 					if let .Some(e) = res.error {

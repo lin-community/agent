@@ -1,0 +1,21 @@
+//! Internal `Channel[Bool]` mutex used on threaded targets (`BuildTarget.HAS_THREADS`).
+
+@file:When(BuildTarget.HAS_THREADS)
+
+struct AgentLock {
+	sem: Channel[Bool]
+}
+
+fun NewAgentLock() -> AgentLock {
+	let sem = Channel[Bool].New(1)
+	_ = sem.TrySend(true)
+	AgentLock{ sem: sem }
+}
+
+fun LockAgent(lock: AgentLock) {
+	_ = <-lock.sem
+}
+
+fun UnlockAgent(lock: AgentLock) {
+	_ = lock.sem.TrySend(true)
+}

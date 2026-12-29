@@ -132,6 +132,57 @@ fun TestAgentLoopRetryWithResilience(t: ^testing.Test) {
 }
 
 @Test
+fun TestAgentLoopJitterCsprngAndSeededConstructors(t: ^testing.Test) {
+	let tools = ToolRegistry.New()
+	let guard = PolicyGuard.New()
+
+	// 1. Default CSPRNG-seeded jitter succeeds cleanly across transient provider errors.
+	let mock1 = MockProvider.New()
+	mock1.PushError(AgentError.New(.Provider, "transient 503"))
+	mock1.PushError(AgentError.New(.Provider, "transient 502"))
+	mock1.PushText("csprng-ok")
+	let csprngOpts = AgentOptions{
+		model: "mock-model"
+		retryPolicy: resilience.RetryPolicy{
+			maxAttempts: 4
+			baseDelayMs: 5
+			maxDelayMs: 50
+			maxElapsedMs: 5000
+			backoff: .Exponential
+			jitter: true
+		}
+	}
+	let csprngLoop = TestExpectOk(
+		t,
+		AgentLoop.NewWithOptions(mock1.AsProvider(), tools, guard, AgentBudgets.Default(), csprngOpts),
+		"csprng jitter loop",
+	)
+	let r1 = TestExpectOk(t, csprngLoop.Run("sys", "retry"), "csprng jitter run")
+	t.Equal(r1.output, "csprng-ok")
+	t.Equal(mock1.CallCount(), 3)
+
+	// 2. Deterministic seeded constructor (`NewWithSeed`) and `AgentOptions.retryJitterSeed` work reproducibly.
+	let mock2 = MockProvider.New()
+	mock2.PushError(AgentError.New(.Provider, "transient 503"))
+	mock2.PushText("seeded-ok")
+	let seededLoop = AgentLoop.NewWithSeed(mock2.AsProvider(), tools, guard, AgentBudgets.Default(), 42u64)
+	let r2 = TestExpectOk(t, seededLoop.Run("sys", "seeded"), "seeded run")
+	t.Equal(r2.output, "seeded-ok")
+	t.Equal(mock2.CallCount(), 2)
+
+	// 3. Verify MakeJitterRng deterministic seed reproducibility vs CSPRNG entropy diversity.
+	var detA = MakeJitterRng(.Some(99u64))
+	var detB = MakeJitterRng(.Some(99u64))
+	t.Equal(detA.NextU64(), detB.NextU64(), "same explicit seed must produce identical sequence")
+
+	var randA = MakeJitterRng(.None)
+	var randB = MakeJitterRng(.None)
+	let pairA = randA.NextU64() ^ randA.NextU64()
+	let pairB = randB.NextU64() ^ randB.NextU64()
+	t.Assert(pairA != pairB, "default CSPRNG-seeded jitter RNGs must not reuse a fixed seed")
+}
+
+@Test
 fun TestMcpToolBridgeEndToEnd(t: ^testing.Test) {
 	let server = mcp.McpServer.New(mcp.Implementation{ name: "calc-srv"; version: "0.1.0" }, mcp.McpLimits.Default())
 	let mcpTool = mcp.NewTool(

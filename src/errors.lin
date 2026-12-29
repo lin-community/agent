@@ -174,23 +174,6 @@ fun ClipUtf8Bytes(s: String, maxBytes: I64) -> String {
 	String.FromBytes(raw[0..end])
 }
 
-/// Creates a binary `Channel[Bool]` mutex (initialized unlocked).
-fun NewAgentLock() -> Channel[Bool] {
-	let sem = Channel[Bool].New(1)
-	_ = sem.TrySend(true)
-	sem
-}
-
-/// Acquires a binary `Channel[Bool]` mutex.
-fun LockAgent(sem: Channel[Bool]) {
-	_ = <-sem
-}
-
-/// Releases a binary `Channel[Bool]` mutex.
-fun UnlockAgent(sem: Channel[Bool]) {
-	_ = sem.TrySend(true)
-}
-
 const MAX_JSON_CONVERT_DEPTH: I64 = 32
 
 /// Converts a `std.json.Value` into an `expr.ExprValue` with bounded recursion depth.

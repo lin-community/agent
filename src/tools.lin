@@ -41,7 +41,7 @@ struct ToolRegistryState {
 /// and invokes user tool callbacks strictly outside the internal lock (P8).
 pub struct ToolRegistry {
 	state: ^ToolRegistryState
-	lock: Channel[Bool]
+	lock: AgentLock
 }
 
 fun FormatSchemaErrors(res: json_schema.ValidationResult) -> String {

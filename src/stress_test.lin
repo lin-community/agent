@@ -14,8 +14,6 @@ fun StressMakeVec(dim: I64, seed: I64) -> List[F32] {
 	v
 }
 
-// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-061 — keep the concurrent --race test
-// first in this file with 4 workers to avoid 0.20.2 shadow-state false positives.
 fun StressAgentWorker(tools: ToolRegistry, guard: PolicyGuard, mock: MockProvider, iters: I64) -> Bool {
 	let loop = AgentLoop.New(mock.AsProvider(), tools, guard, AgentBudgets.Default())
 	var ok = true

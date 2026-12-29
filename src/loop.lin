@@ -39,6 +39,9 @@ pub struct AgentOptions {
 		jitter: false
 	}
 	pub breakerOptions: resilience.BreakerOptions = resilience.BreakerOptions{}
+	/// Optional deterministic PRNG seed for retry jitter (used in reproducible tests).
+	/// When `.None` (default), retry jitter is seeded from the OS CSPRNG (`std.rand`).
+	pub retryJitterSeed: ?U64 = .None
 }
 
 /// Multi-turn ReAct agent orchestration loop.
@@ -88,13 +91,24 @@ fun LoopClipToolOutput(
 	}
 }
 
+fun MakeJitterRng(jitterSeed: ?U64) -> rand.Rng {
+	match jitterSeed {
+		.Some(seed) => rand.Rng.FromSeed(seed)
+		.None => match rand.Rng.FromEntropy() {
+			.Ok(r) => r
+			.Err(_) => rand.Rng.New()
+		}
+	}
+}
+
 fun CallProviderWithResilience(
 	provider: ModelProvider,
 	req: llm.ChatRequest,
 	policy: resilience.RetryPolicy,
 	breaker: resilience.CircuitBreaker,
+	jitterSeed: ?U64,
 ) -> llm.ChatResponse ! AgentError {
-	var rng = rand.Rng.FromSeed(1337 as U64)
+	var rng = MakeJitterRng(jitterSeed)
 	var attempt: I64 = 1
 	var elapsedMs: I64 = 0
 	var lastErr = AgentError.New(.Provider, "provider call failed")
@@ -133,6 +147,27 @@ def AgentLoop {
 	/// Creates an `AgentLoop` with default `AgentOptions`.
 	pub fun New(provider: ModelProvider, tools: ToolRegistry, guard: PolicyGuard, budgets: AgentBudgets) -> AgentLoop {
 		let opts = AgentOptions{}
+		AgentLoop{
+			provider: provider
+			tools: tools
+			guard: guard
+			budgets: budgets
+			opts: opts
+			breaker: MakeBreaker(opts.breakerOptions)
+			encoder: MakeEncoder()
+		}
+	}
+
+	/// Creates an `AgentLoop` with a deterministic retry jitter seed (intended for reproducible tests).
+	pub fun NewWithSeed(
+		provider: ModelProvider,
+		tools: ToolRegistry,
+		guard: PolicyGuard,
+		budgets: AgentBudgets,
+		seed: U64,
+	) -> AgentLoop {
+		var opts = AgentOptions{}
+		opts.retryJitterSeed = .Some(seed)
 		AgentLoop{
 			provider: provider
 			tools: tools
@@ -241,7 +276,13 @@ def AgentLoop {
 			if llmTools.Len() > 0 {
 				req = req.WithTools(llmTools)
 			}
-			let resp = try CallProviderWithResilience(self.provider, req, self.opts.retryPolicy, self.breaker)
+			let resp = try CallProviderWithResilience(
+				self.provider,
+				req,
+				self.opts.retryPolicy,
+				self.breaker,
+				self.opts.retryJitterSeed,
+			)
 			let content = resp.FirstContent()
 			let calls = resp.FirstToolCalls()
 

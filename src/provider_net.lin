@@ -1,0 +1,57 @@
+//! Networked `LlmProvider` methods gated behind `BuildTarget.HAS_NET`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import llm
+
+def LlmProvider {
+	/// Executes a non-streaming chat completion request over native TLS (`HAS_NET`).
+	pub fun Chat(self, req: llm.ChatRequest) -> llm.ChatResponse ! AgentError {
+		var effective = req
+		if effective.model.Len() == 0 {
+			effective.model = self.model
+		}
+		let res = match self.kind {
+			.OpenAI => self.client.Chat(effective)
+			.Anthropic => self.client.AnthropicChat(effective)
+			.Gemini => self.client.GeminiGenerate(effective)
+		}
+		match res {
+			.Ok(resp) => .Ok(resp)
+			.Err(e) => .Err(MapLlmError(e))
+		}
+	}
+
+	/// Executes an incremental streaming chat completion request over native TLS (`HAS_NET`).
+	pub fun ChatStream(self, req: llm.ChatRequest, onDelta: (String) -> Unit) -> llm.ChatResponse ! AgentError {
+		var effective = req
+		if effective.model.Len() == 0 {
+			effective.model = self.model
+		}
+		let res = match self.kind {
+			.OpenAI => self.client.ChatStream(effective, (chunk: llm.ChatChunk) => {
+				let delta = chunk.FirstDeltaContent()
+				if delta.Len() > 0 {
+					onDelta(delta)
+				}
+			})
+			.Anthropic => self.client.AnthropicChatStream(effective, onDelta)
+			.Gemini => self.client.GeminiGenerateStream(effective, onDelta)
+		}
+		match res {
+			.Ok(resp) => .Ok(resp)
+			.Err(e) => .Err(MapLlmError(e))
+		}
+	}
+
+	/// Exposes this `LlmProvider` as a streaming-capable `ModelProvider` (`HAS_NET`).
+	pub fun AsProvider(self) -> ModelProvider {
+		let captured = self
+		let label = "llm:" + captured.kind.ToString() + ":" + captured.model
+		ModelProvider.FromStreamFn(
+			label,
+			(req: llm.ChatRequest) => captured.Chat(req),
+			(req: llm.ChatRequest, onDelta: (String) -> Unit) => captured.ChatStream(req, onDelta),
+		)
+	}
+}
