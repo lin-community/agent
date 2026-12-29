@@ -90,17 +90,28 @@ fun CountTokensSafe(enc: tiktoken.BpeEncoder, text: String) -> I64 ! AgentError 
 	}
 }
 
-/// Truncates `text` to at most `maxTokens` ordinary tokens on a valid UTF-8 boundary.
-fun TruncateTokensSafe(enc: tiktoken.BpeEncoder, text: String, maxTokens: I64) -> String ! AgentError {
+/// Truncates `text` to at most `maxTokens` ordinary tokens on a valid UTF-8 boundary,
+/// returning `(clippedText, tokenCount)` in a single tokenization pass.
+fun TruncateTokensWithCount(
+	enc: tiktoken.BpeEncoder,
+	text: String,
+	maxTokens: I64,
+) -> struct(String, I64) ! AgentError {
 	if maxTokens <= 0 || text.Len() == 0 {
-		return .Ok("")
+		return .Ok(.("", 0))
+	}
+	// Byte-level BPE produces at most 1 token per raw UTF-8 byte; when `text.Len() <= maxTokens`,
+	// truncation is impossible and `CountTokensOrdinary` avoids allocating a token ID list.
+	if text.Len() <= maxTokens {
+		let count = try CountTokensSafe(enc, text)
+		return .Ok(.(text, count))
 	}
 	let toks = match enc.EncodeOrdinary(text) {
 		.Ok(t) => t
 		.Err(e) => return .Err(AgentError.WithDetail(.Memory, "token encode failed", e.ToString()))
 	}
 	if toks.Len() <= maxTokens {
-		return .Ok(text)
+		return .Ok(.(text, toks.Len()))
 	}
 	let clipped = List[U32].WithCapacity(maxTokens)
 	var i: I64 = 0
@@ -115,9 +126,20 @@ fun TruncateTokensSafe(enc: tiktoken.BpeEncoder, text: String, maxTokens: I64) -
 	let bs = raw.AsSlice()
 	let validLen = ValidUtf8PrefixLen(bs)
 	if validLen == 0 {
-		return .Ok("")
+		return .Ok(.("", 0))
 	}
-	.Ok(String.FromBytes(bs[0..validLen]))
+	let out = String.FromBytes(bs[0..validLen])
+	if validLen == bs.Len() {
+		return .Ok(.(out, maxTokens))
+	}
+	let count = try CountTokensSafe(enc, out)
+	.Ok(.(out, count))
+}
+
+/// Truncates `text` to at most `maxTokens` ordinary tokens on a valid UTF-8 boundary.
+fun TruncateTokensSafe(enc: tiktoken.BpeEncoder, text: String, maxTokens: I64) -> String ! AgentError {
+	let pair = try TruncateTokensWithCount(enc, text, maxTokens)
+	.Ok(pair.0)
 }
 
 def RagMemory {
@@ -271,36 +293,55 @@ def RagMemory {
 
 	/// Recalls top-K documents and joins them within the `maxTokens` context budget.
 	pub fun RecallContext(self, queryVec: Slice[F32]) -> String ! AgentError {
-		let docs = try self.RecallDocs(queryVec)
-		if docs.Len() == 0 {
+		let hits = match self.index.Search(queryVec, self.topK) {
+			.Ok(h) => h
+			.Err(e) => return .Err(AgentError.WithDetail(.Memory, "vector search failed", e.ToString()))
+		}
+		if hits.Len() == 0 {
 			return .Ok("")
 		}
-		let sb = StringBuilder.New()
+		let docCount = self.docIds.Len()
+		var estBytes: I64 = 0
+		var k: I64 = 0
+		for k < hits.Len() {
+			let slot = hits[k].id
+			if slot >= 0 && slot < docCount {
+				estBytes += self.docTexts[slot].Len() + 2
+			}
+			k += 1
+		}
+		let sb = StringBuilder.WithCapacity(if estBytes > 0 { estBytes } else { 64 })
 		var usedTokens: I64 = 0
 		var i: I64 = 0
-		for i < docs.Len() {
-			let doc = docs[i]
-			if doc.text.Len() == 0 {
+		for i < hits.Len() {
+			let slot = hits[i].id
+			if slot < 0 || slot >= docCount {
 				i += 1
 				continue
 			}
-			let sep = if sb.Len() > 0 { "\n\n" } else { "" }
-			let sepTokens: I64 = if sep.Len() > 0 { 1 } else { 0 }
+			let text = self.docTexts[slot]
+			if text.Len() == 0 {
+				i += 1
+				continue
+			}
+			let tokens = self.docTokens[slot]
+			let hasPrev = sb.Len() > 0
+			let sepTokens: I64 = if hasPrev { 1 } else { 0 }
 			if usedTokens + sepTokens >= self.maxTokens {
 				break
 			}
 			let remaining = self.maxTokens - usedTokens - sepTokens
-			if doc.tokens <= remaining {
-				if sep.Len() > 0 {
-					sb.Append(sep)
+			if tokens <= remaining {
+				if hasPrev {
+					sb.Append("\n\n")
 				}
-				sb.Append(doc.text)
-				usedTokens += sepTokens + doc.tokens
+				sb.Append(text)
+				usedTokens += sepTokens + tokens
 			} else {
-				let clipped = try TruncateTokensSafe(self.encoder, doc.text, remaining)
+				let clipped = try TruncateTokensSafe(self.encoder, text, remaining)
 				if clipped.Len() > 0 {
-					if sep.Len() > 0 {
-						sb.Append(sep)
+					if hasPrev {
+						sb.Append("\n\n")
 					}
 					sb.Append(clipped)
 				}

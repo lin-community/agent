@@ -31,6 +31,46 @@ struct ToolEntry {
 	fn: ToolFn
 }
 
+struct ResolvedToolCall {
+	entry: ToolEntry
+	maxArgsBytes: I64
+	maxOutputBytes: I64
+}
+
+fun InvokeResolvedTool(resolved: ResolvedToolCall, name: String, argsJson: String) -> String ! AgentError {
+	if argsJson.Len() > resolved.maxArgsBytes {
+		return .Err(AgentError.New(.LimitExceeded, "tool arguments exceed maxArgsBytes"))
+	}
+	let effectiveArgs = if IsBlankAscii(argsJson) {
+		"{}"
+	} else {
+		argsJson
+	}
+	let validation = match json_schema.ValidateJson(resolved.entry.compiled, effectiveArgs) {
+		.Ok(r) => r
+		.Err(e) => {
+			return .Err(AgentError.WithDetail(.ToolArgsInvalid, "invalid JSON arguments for tool '" + name + "'", e.ToString()))
+		}
+	}
+	if !validation.valid {
+		return .Err(AgentError.WithDetail(
+			.ToolArgsInvalid,
+			"arguments rejected for tool '" + name + "'",
+			FormatSchemaErrors(validation),
+		))
+	}
+	let fn = resolved.entry.fn
+	let recovered = recover { fn(effectiveArgs) }
+	let output = match recovered {
+		.Ok(inner) => match inner {
+			.Ok(text) => text
+			.Err(e) => return .Err(e)
+		}
+		.Err(panicMsg) => return .Err(AgentError.WithDetail(.Provider, "tool handler panicked: " + name, panicMsg))
+	}
+	.Ok(ClipUtf8Bytes(output, resolved.maxOutputBytes))
+}
+
 struct ToolRegistryState {
 	limits: ToolLimits
 	entries: List[ToolEntry]
@@ -173,11 +213,8 @@ def ToolRegistry {
 		out
 	}
 
-	/// Validates `argsJson` against the precompiled schema and invokes the tool callback.
-	///
-	/// Per P8, the internal lock is released before JSON validation and before executing
-	/// the callback, preventing head-of-line blocking and reentrant deadlocks.
-	pub fun Call(self, name: String, argsJson: String) -> String ! AgentError {
+	/// Internal single-lock resolution for `AgentLoop` (lock released before guard, validation, and callback).
+	fun ResolveForCall(self, name: String) -> ResolvedToolCall ! AgentError {
 		LockAgent(self.lock)
 		let st = self.state
 		let maxArgsBytes = (*st).limits.maxArgsBytes
@@ -192,38 +229,20 @@ def ToolRegistry {
 		}
 		let entry = (*st).entries[foundIdx]
 		UnlockAgent(self.lock)
+		.Ok(ResolvedToolCall{
+			entry: entry
+			maxArgsBytes: maxArgsBytes
+			maxOutputBytes: maxOutputBytes
+		})
+	}
 
-		if argsJson.Len() > maxArgsBytes {
-			return .Err(AgentError.New(.LimitExceeded, "tool arguments exceed maxArgsBytes"))
-		}
-		let effectiveArgs = if argsJson.Trim().Len() == 0 {
-			"{}"
-		} else {
-			argsJson
-		}
-		let validation = match json_schema.ValidateJson(entry.compiled, effectiveArgs) {
-			.Ok(r) => r
-			.Err(e) => {
-				return .Err(AgentError.WithDetail(.ToolArgsInvalid, "invalid JSON arguments for tool '" + name + "'", e.ToString()))
-			}
-		}
-		if !validation.valid {
-			return .Err(AgentError.WithDetail(
-				.ToolArgsInvalid,
-				"arguments rejected for tool '" + name + "'",
-				FormatSchemaErrors(validation),
-			))
-		}
-		let fn = entry.fn
-		let recovered = recover { fn(effectiveArgs) }
-		let output = match recovered {
-			.Ok(inner) => match inner {
-				.Ok(text) => text
-				.Err(e) => return .Err(e)
-			}
-			.Err(panicMsg) => return .Err(AgentError.WithDetail(.Provider, "tool handler panicked: " + name, panicMsg))
-		}
-		.Ok(ClipUtf8Bytes(output, maxOutputBytes))
+	/// Validates `argsJson` against the precompiled schema and invokes the tool callback.
+	///
+	/// Per P8, the internal lock is released before JSON validation and before executing
+	/// the callback, preventing head-of-line blocking and reentrant deadlocks.
+	pub fun Call(self, name: String, argsJson: String) -> String ! AgentError {
+		let resolved = try self.ResolveForCall(name)
+		InvokeResolvedTool(resolved, name, argsJson)
 	}
 
 	/// Exports all registered tools as `llm.ToolDef` definitions for chat requests.

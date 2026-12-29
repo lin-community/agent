@@ -27,7 +27,7 @@
 
 ```toml
 [dependencies]
-"lin-community/agent" = "0.1.2"
+"lin-community/agent" = "0.1.4"
 ```
 
 ## 快速上手
@@ -90,16 +90,16 @@ try g.AddNode("publish", (st: agent.WorkflowState) => .Done(st))
 - **硬预算防失控**：超步数、超工具调用次数、超 token 预算统一终止循环或流式响应并返回 `.BudgetExceeded`。
 - **跨目标可移植**：核心模块无文件系统与线程依赖；`KvBackedMemory` 隔离在 `@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)` 后，`LlmProvider.Chat` / `ChatStream` 隔离在 `@When(BuildTarget.HAS_NET)` 后。
 
-## 历史性能基线（Historical）
+## 性能基准测试
 
-以下为早期版本在 `lin 0.20.2` 上的历史实测数据（`aarch64-macos | samples=5, warmup=50ms, time=200ms`）：
+在 `aarch64-macos`（`Lin 0.22.0-rc.1`，`lin bench . --samples 5 --time 200ms`，100% 安全纯 Lin / 零 `unsafe`）下实测：
 
-| 基准项 | 中位数 | +/- | 均值 | 分配字节/次 | allocs/op |
+| 基准项 | `0.1.3` 基线 | `0.1.4` 优化后 | 加速比 | 分配字节/次 | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchToolValidateAndCall` | 19.8 us | 4.6% | 20.0 us | 1.0 KB | 10 |
-| `BenchPolicyGuardEval` | 27.8 us | 20.3% | 29.7 us | 3.5 KB | 22 |
-| `BenchRagRecallTop5` | 169.0 us | 5.9% | 174.0 us | 2.5 KB | 31 |
-| `BenchAgentLoop5StepsMock` | 374.7 us | 5.1% | 376.8 us | 24.4 KB | 179 |
+| `BenchToolValidateAndCall` | `2.8 us` (`1.4 KB / 10a`) | `2.4 us` | `1.17x` | `871 B` | `8` |
+| `BenchPolicyGuardEval` | `5.5 us` (`3.5 KB / 22a`) | `1.9 us` | `2.89x` | `770 B` | `4` |
+| `BenchRagRecallTop5` | `15.9 us` (`2.5 KB / 30a`) | `14.3 us` | `1.11x` | `2.3 KB` | `27` |
+| `BenchAgentLoop5StepsMock` | `79.0 us` (`27.1 KB / 185a`) | `46.4 us` | `1.70x` | `14.6 KB` | `122` |
 
 ## 已知限制（Known Limitations）
 

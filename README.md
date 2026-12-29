@@ -27,7 +27,7 @@ Add to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/agent" = "0.1.2"
+"lin-community/agent" = "0.1.4"
 ```
 
 ## Quick Start
@@ -90,16 +90,16 @@ try g.AddNode("publish", (st: agent.WorkflowState) => .Done(st))
 - **Hard budgets**: `maxSteps`, `maxToolCalls`, and `maxTotalTokens` terminate runaway loops and streaming responses with `.BudgetExceeded`.
 - **Portability**: Core modules (`errors`, `provider`, `tools`, `guard`, `memory`, `loop`, `workflow`) avoid FS and threads; `KvBackedMemory` is gated behind `@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)` and `LlmProvider.Chat` / `ChatStream` behind `@When(BuildTarget.HAS_NET)`.
 
-## Performance Baselines (Historical)
+## Performance Benchmarks
 
-Historical baseline measured on `lin 0.20.2` (`aarch64-macos`, `samples=5`, `warmup=50ms`, `time=200ms`):
+Measured on `aarch64-macos` with `Lin 0.22.0-rc.1` (`lin bench . --samples 5 --time 200ms`, 100% safe pure Lin / zero `unsafe`):
 
-| Benchmark | Median | +/- | Mean | B/op | allocs/op |
+| Benchmark | `0.1.3` Baseline | `0.1.4` Optimized | Speedup | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchToolValidateAndCall` | 19.8 us | 4.6% | 20.0 us | 1.0 KB | 10 |
-| `BenchPolicyGuardEval` | 27.8 us | 20.3% | 29.7 us | 3.5 KB | 22 |
-| `BenchRagRecallTop5` | 169.0 us | 5.9% | 174.0 us | 2.5 KB | 31 |
-| `BenchAgentLoop5StepsMock` | 374.7 us | 5.1% | 376.8 us | 24.4 KB | 179 |
+| `BenchToolValidateAndCall` | `2.8 us` (`1.4 KB / 10a`) | `2.4 us` | `1.17x` | `871 B` | `8` |
+| `BenchPolicyGuardEval` | `5.5 us` (`3.5 KB / 22a`) | `1.9 us` | `2.89x` | `770 B` | `4` |
+| `BenchRagRecallTop5` | `15.9 us` (`2.5 KB / 30a`) | `14.3 us` | `1.11x` | `2.3 KB` | `27` |
+| `BenchAgentLoop5StepsMock` | `79.0 us` (`27.1 KB / 185a`) | `46.4 us` | `1.70x` | `14.6 KB` | `122` |
 
 ## Known Limitations
 

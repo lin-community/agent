@@ -78,16 +78,16 @@ fun LoopCountTokens(encoderOpt: ?tiktoken.BpeEncoder, text: String) -> I64 ! Age
 	}
 }
 
-fun LoopClipToolOutput(
+fun LoopClipToolOutputAndCount(
 	encoderOpt: ?tiktoken.BpeEncoder,
 	raw: String,
 	maxBytes: I64,
 	maxTokens: I64,
-) -> String ! AgentError {
+) -> struct(String, I64) ! AgentError {
 	let byBytes = ClipUtf8Bytes(raw, maxBytes)
 	match encoderOpt {
-		.Some(enc) => TruncateTokensSafe(enc, byBytes, maxTokens)
-		.None => .Ok(byBytes)
+		.Some(enc) => TruncateTokensWithCount(enc, byBytes, maxTokens)
+		.None => .Err(AgentError.New(.Memory, "tiktoken encoder unavailable"))
 	}
 }
 
@@ -108,7 +108,7 @@ fun CallProviderWithResilience(
 	breaker: resilience.CircuitBreaker,
 	jitterSeed: ?U64,
 ) -> llm.ChatResponse ! AgentError {
-	var rng = MakeJitterRng(jitterSeed)
+	var rngOpt: ?rand.Rng = .None
 	var attempt: I64 = 1
 	var elapsedMs: I64 = 0
 	var lastErr = AgentError.New(.Provider, "provider call failed")
@@ -131,7 +131,12 @@ fun CallProviderWithResilience(
 				if !policy.ShouldRetry(attempt, elapsedMs) {
 					return .Err(err)
 				}
+				var rng = match rngOpt {
+					.Some(r) => r
+					.None => MakeJitterRng(jitterSeed)
+				}
 				let delay = policy.NextDelayMs(attempt, var rng)
+				rngOpt = .Some(rng)
 				if delay > policy.maxElapsedMs - elapsedMs {
 					return .Err(err)
 				}
@@ -235,8 +240,8 @@ def AgentLoop {
 			systemPrompt
 		}
 
-		let messages: List[llm.ChatMessage] = []
-		let trace: List[AgentTraceStep] = []
+		let messages: List[llm.ChatMessage] = List[llm.ChatMessage].WithCapacity(8)
+		let trace: List[AgentTraceStep] = List[AgentTraceStep].WithCapacity(8)
 		var totalTokens: I64 = 0
 
 		if effectiveSystem.Len() > 0 {
@@ -332,20 +337,19 @@ def AgentLoop {
 				}
 				let toolName = tc.function.name
 				let argsJson = tc.function.arguments
-				let spec = match self.tools.GetSpec(toolName) {
-					.Some(s) => s
-					.None => return .Err(AgentError.New(.ToolNotFound, "unknown tool: " + toolName))
-				}
+				let resolved = try self.tools.ResolveForCall(toolName)
+				let spec = resolved.entry.spec
 				try self.guard.Check(spec.name, argsJson, spec.riskLevel)
-				let rawOut = try self.tools.Call(spec.name, argsJson)
+				let rawOut = try InvokeResolvedTool(resolved, spec.name, argsJson)
 				try self.guard.CheckOutput(spec.name, rawOut, spec.riskLevel)
-				let clippedOut = try LoopClipToolOutput(
+				let clippedPair = try LoopClipToolOutputAndCount(
 					self.encoder,
 					rawOut,
 					self.opts.maxToolOutputBytes,
 					self.opts.maxToolOutputTokens,
 				)
-				let toolTokens = try LoopCountTokens(self.encoder, clippedOut)
+				let clippedOut = clippedPair.0
+				let toolTokens = clippedPair.1
 				totalTokens += toolTokens
 				if totalTokens > self.budgets.maxTotalTokens {
 					return .Err(AgentError.New(.BudgetExceeded, "maxTotalTokens exceeded after tool output"))
@@ -397,8 +401,8 @@ def AgentLoop {
 			systemPrompt
 		}
 
-		let messages: List[llm.ChatMessage] = []
-		let trace: List[AgentTraceStep] = []
+		let messages: List[llm.ChatMessage] = List[llm.ChatMessage].WithCapacity(8)
+		let trace: List[AgentTraceStep] = List[AgentTraceStep].WithCapacity(8)
 		var totalTokens: I64 = 0
 
 		if effectiveSystem.Len() > 0 {
@@ -547,17 +551,17 @@ def AgentLoop {
 				}
 				let toolName = tc.function.name
 				let argsJson = tc.function.arguments
-				let spec = match self.tools.GetSpec(toolName) {
-					.Some(s) => s
-					.None => {
-						let err = AgentError.New(.ToolNotFound, "unknown tool: " + toolName)
+				let resolved = match self.tools.ResolveForCall(toolName) {
+					.Ok(r) => r
+					.Err(err) => {
 						onEvent(.Error(err))
 						return .Err(err)
 					}
 				}
+				let spec = resolved.entry.spec
 				try self.guard.Check(spec.name, argsJson, spec.riskLevel)
 				onEvent(.ToolCalled(spec.name, argsJson))
-				let rawOut = match self.tools.Call(spec.name, argsJson) {
+				let rawOut = match InvokeResolvedTool(resolved, spec.name, argsJson) {
 					.Ok(o) => o
 					.Err(e) => {
 						onEvent(.Error(e))
@@ -565,13 +569,14 @@ def AgentLoop {
 					}
 				}
 				try self.guard.CheckOutput(spec.name, rawOut, spec.riskLevel)
-				let clippedOut = try LoopClipToolOutput(
+				let clippedPair = try LoopClipToolOutputAndCount(
 					self.encoder,
 					rawOut,
 					self.opts.maxToolOutputBytes,
 					self.opts.maxToolOutputTokens,
 				)
-				let toolTokens = try LoopCountTokens(self.encoder, clippedOut)
+				let clippedOut = clippedPair.0
+				let toolTokens = clippedPair.1
 				totalTokens += toolTokens
 				if totalTokens > self.budgets.maxTotalTokens {
 					let err = AgentError.New(.BudgetExceeded, "maxTotalTokens exceeded after tool output")

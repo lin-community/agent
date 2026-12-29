@@ -155,7 +155,24 @@ fun IsValidAgentName(name: String) -> Bool {
 	true
 }
 
+/// Returns `true` when `s` is empty or contains only ASCII whitespace (` `, `\t`, `\r`, `\n`).
+@Inline
+@NoGC
+fun IsBlankAscii(s: String) -> Bool {
+	let raw = s.Bytes()
+	var i: I64 = 0
+	for i < raw.Len() {
+		let b = raw[i]
+		if b != b' ' && b != b'\t' && b != b'\r' && b != b'\n' {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
 /// Truncates `s` to at most `maxBytes` bytes without splitting a UTF-8 code point.
+@Inline
 fun ClipUtf8Bytes(s: String, maxBytes: I64) -> String {
 	if maxBytes <= 0 {
 		return ""

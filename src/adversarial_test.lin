@@ -283,3 +283,42 @@ fun TestAdvBoundaryLimitClamping(t: ^testing.Test) {
 	_ = AdvExpectOk(t, mem.AddDoc("d1", "ok", v.AsSlice()), "d1 ok")
 	AdvExpectKind(t, mem.AddDoc("d2", "overflow", v.AsSlice()), .LimitExceeded, "d2 limit exceeded")
 }
+
+@Test
+fun TestPolicyArgsTrackingTokenClipAndRecallFastPaths(t: ^testing.Test) {
+	// 1. PolicyGuard skips JSON parse when rules only inspect toolName/argsJson/riskLevel,
+	//    and enables parsed `args` immediately when a rule references identifier `args`.
+	t.Assert(!ExprReferencesArgs(#"contains(argsJson, "rm -rf") || riskLevel >= 3"#))
+	t.Assert(ExprReferencesArgs(#"args.path == "/etc/passwd""#))
+	t.Assert(ExprReferencesArgs(#"args["cmd"] == "rm""#))
+
+	var g = PolicyGuard.New()
+	_ = AdvExpectOk(t, g.AddDenyRule("no_rm", #"contains(argsJson, "rm -rf")"#), "rule argsJson")
+	_ = AdvExpectOk(t, g.Check("read_file", #"{"path":"/tmp/ok"}"#, 0), "allowed without args parse")
+	AdvExpectKind(t, g.Check("read_file", #"{"cmd":"rm -rf /"}"#, 0), .ToolDenied, "denied via argsJson")
+
+	_ = AdvExpectOk(t, g.AddDenyRule("no_etc", #"args.path == "/etc/passwd""#), "rule args.path")
+	_ = AdvExpectOk(t, g.Check("read_file", #"{"path":"/data/safe.txt"}"#, 0), "allowed with parsed args")
+	AdvExpectKind(t, g.Check("read_file", #"{"path":"/etc/passwd"}"#, 0), .ToolDenied, "denied via parsed args")
+
+	// 2. ToolRegistry.Call treats ASCII blank args as `{}`.
+	let tools = ToolRegistry.New()
+	_ = AdvExpectOk(
+		t,
+		tools.Register(
+			ToolSpec{ name: "ping"; description: "ping"; schemaJson: #"{"type":"object"}"# },
+			(argsJson: String) => .Ok(argsJson),
+		),
+		"register ping",
+	)
+	t.Equal(AdvExpectOk(t, tools.Call("ping", " \t\r\n "), "blank args"), "{}")
+
+	// 3. RecallContext direct search joins top-K docs within token budget.
+	var mem = AdvExpectOk(t, RagMemory.New(2, 2, 64), "rag init")
+	let v1: List[F32] = [1.0 as F32, 0.0 as F32]
+	let v2: List[F32] = [0.9 as F32, 0.1 as F32]
+	_ = AdvExpectOk(t, mem.AddDoc("a", "alpha doc", v1.AsSlice()), "add a")
+	_ = AdvExpectOk(t, mem.AddDoc("b", "beta doc", v2.AsSlice()), "add b")
+	let ctx = AdvExpectOk(t, mem.RecallContext(v1.AsSlice()), "recall")
+	t.Assert(ctx.Contains("alpha doc") && ctx.Contains("beta doc"), "both docs recalled")
+}
