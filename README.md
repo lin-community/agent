@@ -1,19 +1,25 @@
+English | [简体中文](README.zh-CN.md)
+
 # agent
 
 Pure-Lin AI Agent, RAG, tool-calling, policy guard, and DAG workflow orchestration engine built on top of the [Lin](https://github.com/linlang-dev/lin) ecosystem.
 
-## Features
-
-- **Provider Abstraction**: `ModelProvider` wraps `LlmProvider` (`llm@0.1.2`, OpenAI-compatible HTTP/HTTPS, `@When(BuildTarget.HAS_NET)`) and concurrency-safe `MockProvider` for deterministic offline testing.
-- **Validated Tool Registry & MCP Bridge**: `ToolRegistry` precompiles JSON Schemas (`json_schema`), validates arguments before dispatch, clips outputs on UTF-8 boundaries, recovers handler panics, and executes all user callbacks outside locks (P8). `McpToolBridge` bridges `mcp` `tools/list` and `tools/call` payloads directly into `ToolRegistry`.
-- **Fail-Closed Policy Guard**: `PolicyGuard` precompiles `expr` bytecode rules (zero dynamic `eval`) for pre-call (`Check`) and post-call (`CheckOutput`) allow/deny enforcement.
-- **Bounded ReAct Agent Loop**: `AgentLoop` enforces three hard budgets (`maxSteps`, `maxToolCalls`, `maxTotalTokens` via `tiktoken`), integrated with `resilience` retry backoff and circuit breaking.
-- **RAG Memory**: `RagMemory` provides pure in-memory cosine vector recall (`vec_index.FlatIndex`) with `tiktoken` context-window trimming. Optional `KvBackedMemory` (`@When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)`) persists document text via `kv`.
-- **Acyclic Workflow Graph**: `WorkflowGraph` stores nodes and adjacency lists in a flat arena, performs iterative 3-color DFS cycle detection (`Validate` -> `.CycleDetected`), and supports human-in-the-loop `PauseForApproval` / `Resume`.
-
 ## Requirements
 
-- Lin `>= 0.20.0` (verified with `lin 0.20.2`)
+- Lin `>= 0.22.0`
+- Pure-Lin dependencies: `lin-community/llm >=0.1.4`, `mcp >=0.1.0`, `vec-index >=0.1.0`, `tiktoken >=0.1.0`, `expr >=0.1.0`, `json-schema >=0.1.0`, `resilience >=0.1.0`, `kv >=0.1.0`
+
+## Features
+
+- **Multi-Provider Abstraction & Native TLS 1.3**: `ModelProvider` wraps `LlmProvider` (`llm >=0.1.4`, curl-free native TLS 1.3 with `LlmProviderKind` presets for `OpenAI`, `Anthropic`, and `Gemini`, `@When(BuildTarget.HAS_NET)`) and concurrency-safe `MockProvider` (including streaming chunk simulation via `PushStreamChunks` / `PushStreamChunksWithError`) for deterministic offline testing.
+- **Validated Tool Registry & MCP Bridge**: `ToolRegistry` precompiles JSON Schemas (`json_schema`), validates arguments before dispatch, clips outputs on UTF-8 boundaries, recovers handler panics, and executes all user callbacks outside locks. `McpToolBridge` bridges `mcp` `tools/list` and `tools/call` payloads directly into `ToolRegistry`.
+- **Fail-Closed Policy Guard**: `PolicyGuard` precompiles `expr` bytecode rules (zero dynamic `eval`) for pre-call (`Check`) and post-call (`CheckOutput`) allow/deny enforcement.
+- **Bounded ReAct Agent Loop with Streaming Budget Abort**: `AgentLoop` enforces three hard budgets (`maxSteps`, `maxToolCalls`, `maxTotalTokens` via `tiktoken`), integrated with `resilience` retry backoff and circuit breaking. `RunStream` and `RunStreaming` emit incremental `StreamEvent` callbacks (`StepStarted`, `Token`, `ToolCalled`, `Completed`, `Error`) and abort streaming immediately when budgets are exceeded.
+- **RAG Memory**: `RagMemory` provides pure in-memory cosine vector recall (`vec_index.FlatIndex`) with `tiktoken` context-window trimming. Optional `KvBackedMemory` (`@When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)`) persists document text via `kv`.
+- **Conditional, Parallel & HITL Acyclic Workflow Graph**: `WorkflowGraph` stores nodes and adjacency lists in a flat arena, performs iterative 3-color DFS cycle detection (`Validate` -> `.CycleDetected`), and supports:
+  - Conditional routing via precompiled `expr` predicates (`AddConditionalEdge`)
+  - Bounded parallel fan-out (`RunParallel` with `ParallelFanOutConfig` and `ParallelErrorPolicy`: `FailFast` / `CollectErrors`)
+  - Human-in-the-loop approval gates & serializable checkpoints (`PauseForApproval`, `AddApprovalGate`, `WorkflowCheckpoint.ToJson` / `FromJson`, `Resume`, `ResumeWithDecision` with `ApprovalDecision`: `Approve`, `ModifyAndApprove`, `Reject`)
 
 ## Installation
 
@@ -21,7 +27,7 @@ Add to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/agent" = ">=0.1.0"
+"lin-community/agent" = "0.1.2"
 ```
 
 ## Quick Start
@@ -49,16 +55,44 @@ let loop = agent.AgentLoop.New(mock.AsProvider(), tools, guard, agent.AgentBudge
 let res = try loop.Run("You are a helpful assistant.", "Weather in Shanghai?")
 ```
 
+### Streaming with Live Events
+
+```lin
+import agent
+
+let res = try loop.RunStream("You are concise.", "Summarize Lin.", (ev: agent.StreamEvent) => {
+	match ev {
+		.Token(delta) => Print(delta)
+		.ToolCalled(name, _) => Println("[tool] " + name)
+		.Completed(steps, calls, tokens) => Println("done steps=" + steps.ToString() + " tokens=" + tokens.ToString())
+		_ => ()
+	}
+})
+```
+
+### Conditional & Human-in-the-Loop Workflow
+
+```lin
+import agent
+
+var g = agent.WorkflowGraph.New()
+try g.AddNode("draft", (st: agent.WorkflowState) => .Next(st))
+try g.AddApprovalGate("review", "requires manager approval")
+try g.AddConditionalEdge("draft", "risk == \"high\"", "review")
+try g.AddConditionalEdge("draft", "risk != \"high\"", "publish")
+try g.AddNode("publish", (st: agent.WorkflowState) => .Done(st))
+```
+
 ## Architecture & Safety Guarantees
 
-- **No locks across callbacks (P8)**: `ToolRegistry.Call`, `AgentLoop`, and `WorkflowGraph.Run` always invoke user tool handlers, model providers, and workflow node handlers outside internal locks.
+- **No locks across callbacks**: `ToolRegistry.Call`, `AgentLoop`, and `WorkflowGraph.Run` always invoke user tool handlers, model providers, and workflow node handlers outside internal locks.
 - **Fail-closed guards**: Invalid policy rule results or non-`Bool` expressions reject tool execution with `.ToolDenied`.
-- **Hard budgets**: `maxSteps`, `maxToolCalls`, and `maxTotalTokens` terminate runaway loops with `.BudgetExceeded`.
-- **Portability**: Core modules (`errors`, `provider`, `tools`, `guard`, `memory`, `loop`, `workflow`) avoid FS and threads; `KvBackedMemory` is gated behind `@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)` and `LlmProvider.Chat` behind `@When(BuildTarget.HAS_NET)`.
+- **Hard budgets**: `maxSteps`, `maxToolCalls`, and `maxTotalTokens` terminate runaway loops and streaming responses with `.BudgetExceeded`.
+- **Portability**: Core modules (`errors`, `provider`, `tools`, `guard`, `memory`, `loop`, `workflow`) avoid FS and threads; `KvBackedMemory` is gated behind `@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)` and `LlmProvider.Chat` / `ChatStream` behind `@When(BuildTarget.HAS_NET)`.
 
-## Performance Baselines
+## Performance Baselines (Historical)
 
-Measured with `lin bench . --samples 5 --time 200ms` (`lin 0.20.2 | aarch64-macos | samples=5, warmup=50ms, time=200ms`):
+Historical baseline measured on `lin 0.20.2` (`aarch64-macos`, `samples=5`, `warmup=50ms`, `time=200ms`):
 
 | Benchmark | Median | +/- | Mean | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -69,10 +103,9 @@ Measured with `lin bench . --samples 5 --time 200ms` (`lin 0.20.2 | aarch64-maco
 
 ## Known Limitations
 
-- Streaming token callbacks in `AgentLoop` are deferred to `0.2.0`.
-- `LlmProvider` delegates network calls to `llm@0.1.2` (callers must supply an API key for live endpoints).
-- `KvBackedMemory` requires `BuildTarget.HAS_FS && BuildTarget.HAS_THREADS` (matching `kv@0.1.0`); on Linux `0.20.2`, `std.fs.File.Sync` flushes stdio buffers only.
-- `WorkflowGraph` follows the first outgoing edge on `.Next`; conditional branching is planned for a future release.
+- `LlmProvider` delegates network calls to `lin-community/llm >=0.1.4` (callers must supply an API key for live OpenAI, Anthropic, or Gemini endpoints).
+- `KvBackedMemory` requires `BuildTarget.HAS_FS && BuildTarget.HAS_THREADS` (matching `kv >=0.1.0`).
+- `WorkflowGraph` enforces acyclic topologies (`Validate` rejects cycles with `.CycleDetected`) and bounded concurrency (`maxParallelConcurrency`, default `32`).
 
 ## Development
 

@@ -1,19 +1,25 @@
+[English](README.md) | 简体中文
+
 # agent
 
-基于 [Lin](https://github.com/linlang-dev/lin) 生态构建的纯 Lin AI Agent 编排引擎，整合多轮 ReAct 工具调用、JSON Schema 参数校验、MCP 桥接、`expr` 安全护栏、`tiktoken` 预算控制、`vec-index`/`kv` RAG 记忆与有向无环工作流图。
-
-## 核心能力
-
-- **模型提供者抽象**：`ModelProvider` 统一封装 `LlmProvider`（基于 `llm@0.1.2`，兼容 OpenAI HTTP/HTTPS，`@When(BuildTarget.HAS_NET)`）以及并发安全的离线 `MockProvider`。
-- **工具注册表与 MCP 桥接**：`ToolRegistry` 在注册阶段预编译 JSON Schema（`json_schema`），调用前严格校验参数，输出按 UTF-8 边界安全裁剪，自动 `recover` 工具 panic，并保证所有回调都在锁外执行（P8）。`McpToolBridge` 可直接将 `mcp` 的 `tools/list` / `tools/call` 桥接至 `ToolRegistry`。
-- **默认拒绝的安全护栏**：`PolicyGuard` 使用 `expr` 预编译字节码规则（零动态 `eval`），支持调用前 `Check` 与调用后 `CheckOutput` 规则拦截。
-- **三重硬预算 ReAct 循环**：`AgentLoop` 强制限制 `maxSteps`、`maxToolCalls` 与 `maxTotalTokens`（通过 `tiktoken` 计数），并内置 `resilience` 重试退避与三态熔断器。
-- **RAG 记忆层**：`RagMemory` 默认纯内存实现（`vec_index.FlatIndex` 余弦检索 + `tiktoken` 上下文窗口裁剪）；可选的 `KvBackedMemory`（`@When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)`）通过 `kv` 持久化文档原文。
-- **无环工作流图**：`WorkflowGraph` 采用扁平 Arena 存储节点与邻接表，执行三色 DFS 环检测（`Validate` 返回 `.CycleDetected`），并支持 `PauseForApproval` / `Resume` 人工审批暂停与恢复。
+基于 [Lin](https://github.com/linlang-dev/lin) 生态构建的纯 Lin AI Agent 编排引擎，整合多轮 ReAct 工具调用、JSON Schema 参数校验、MCP 桥接、`expr` 安全护栏、`tiktoken` 预算控制、`vec-index`/`kv` RAG 记忆以及支持条件/并行/人工审批的有向无环工作流图。
 
 ## 环境要求
 
-- Lin `>= 0.20.0`（已在 `lin 0.20.2` 验证）
+- Lin `>= 0.22.0`
+- 纯 Lin 依赖：`lin-community/llm >=0.1.4`、`mcp >=0.1.0`、`vec-index >=0.1.0`、`tiktoken >=0.1.0`、`expr >=0.1.0`、`json-schema >=0.1.0`、`resilience >=0.1.0`、`kv >=0.1.0`
+
+## 核心能力
+
+- **多厂商模型抽象与原生 TLS 1.3**：`ModelProvider` 统一封装 `LlmProvider`（基于零 `curl`、原生 TLS 1.3 的 `llm >=0.1.4`，通过 `LlmProviderKind` 内置 `OpenAI`、`Anthropic` 与 `Gemini` 预设，`@When(BuildTarget.HAS_NET)`）以及并发安全的离线 `MockProvider`（支持 `PushStreamChunks` / `PushStreamChunksWithError` 流式分片模拟）。
+- **工具注册表与 MCP 桥接**：`ToolRegistry` 在注册阶段预编译 JSON Schema（`json_schema`），调用前严格校验参数，输出按 UTF-8 边界安全裁剪，自动 `recover` 工具 panic，并保证所有回调都在锁外执行。`McpToolBridge` 可直接将 `mcp` 的 `tools/list` / `tools/call` 桥接至 `ToolRegistry`。
+- **默认拒绝的安全护栏**：`PolicyGuard` 使用 `expr` 预编译字节码规则（零动态 `eval`），支持调用前 `Check` 与调用后 `CheckOutput` 规则拦截。
+- **支持流式预算中止的 ReAct 循环**：`AgentLoop` 强制限制 `maxSteps`、`maxToolCalls` 与 `maxTotalTokens`（通过 `tiktoken` 计数），并内置 `resilience` 重试退避与三态熔断器。`RunStream` 与 `RunStreaming` 实时回调 `StreamEvent`（`StepStarted`、`Token`、`ToolCalled`、`Completed`、`Error`），并在超预算时立即中止流式输出。
+- **RAG 记忆层**：`RagMemory` 默认纯内存实现（`vec_index.FlatIndex` 余弦检索 + `tiktoken` 上下文窗口裁剪）；可选的 `KvBackedMemory`（`@When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)`）通过 `kv` 持久化文档原文。
+- **条件路由、并行扇出与 HITL 无环工作流图**：`WorkflowGraph` 采用扁平 Arena 存储节点与邻接表，执行三色 DFS 环检测（`Validate` 返回 `.CycleDetected`），并支持：
+  - 基于预编译 `expr` 谓词的条件边路由（`AddConditionalEdge`）
+  - 有界并行扇出（`RunParallel`，配合 `ParallelFanOutConfig` 与 `ParallelErrorPolicy`：`FailFast` / `CollectErrors`）
+  - 人工审批门与可序列化检查点（`PauseForApproval`、`AddApprovalGate`、`WorkflowCheckpoint.ToJson` / `FromJson`、`Resume`、`ResumeWithDecision` 及 `ApprovalDecision`：`Approve`、`ModifyAndApprove`、`Reject`）
 
 ## 安装
 
@@ -21,7 +27,7 @@
 
 ```toml
 [dependencies]
-"lin-community/agent" = ">=0.1.0"
+"lin-community/agent" = "0.1.2"
 ```
 
 ## 快速上手
@@ -49,16 +55,44 @@ let loop = agent.AgentLoop.New(mock.AsProvider(), tools, guard, agent.AgentBudge
 let res = try loop.Run("You are a helpful assistant.", "Weather in Shanghai?")
 ```
 
+### 流式事件回调
+
+```lin
+import agent
+
+let res = try loop.RunStream("You are concise.", "Summarize Lin.", (ev: agent.StreamEvent) => {
+	match ev {
+		.Token(delta) => Print(delta)
+		.ToolCalled(name, _) => Println("[tool] " + name)
+		.Completed(steps, calls, tokens) => Println("done steps=" + steps.ToString() + " tokens=" + tokens.ToString())
+		_ => ()
+	}
+})
+```
+
+### 条件分支与人工审批工作流
+
+```lin
+import agent
+
+var g = agent.WorkflowGraph.New()
+try g.AddNode("draft", (st: agent.WorkflowState) => .Next(st))
+try g.AddApprovalGate("review", "requires manager approval")
+try g.AddConditionalEdge("draft", "risk == \"high\"", "review")
+try g.AddConditionalEdge("draft", "risk != \"high\"", "publish")
+try g.AddNode("publish", (st: agent.WorkflowState) => .Done(st))
+```
+
 ## 架构与安全保证
 
-- **锁外执行外部回调（P8）**：`ToolRegistry.Call`、`AgentLoop` 与 `WorkflowGraph.Run` 均在锁外调用工具回调、模型提供者和工作流节点处理函数，避免队头阻塞与重入死锁。
+- **锁外执行外部回调**：`ToolRegistry.Call`、`AgentLoop` 与 `WorkflowGraph.Run` 均在锁外调用工具回调、模型提供者和工作流节点处理函数，避免队头阻塞与重入死锁。
 - **安全失败关闭（Fail-Closed）**：策略规则求值异常或返回非 `Bool` 值时一律拒绝执行并返回 `.ToolDenied`。
-- **硬预算防失控**：超步数、超工具调用次数、超 token 预算统一返回 `.BudgetExceeded`。
-- **跨目标可移植**：核心模块无文件系统与线程依赖；`KvBackedMemory` 隔离在 `@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)` 后，`LlmProvider.Chat` 隔离在 `@When(BuildTarget.HAS_NET)` 后。
+- **硬预算防失控**：超步数、超工具调用次数、超 token 预算统一终止循环或流式响应并返回 `.BudgetExceeded`。
+- **跨目标可移植**：核心模块无文件系统与线程依赖；`KvBackedMemory` 隔离在 `@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)` 后，`LlmProvider.Chat` / `ChatStream` 隔离在 `@When(BuildTarget.HAS_NET)` 后。
 
-## 性能基线（Performance Baselines）
+## 历史性能基线（Historical）
 
-测试命令：`lin bench . --samples 5 --time 200ms`（`lin 0.20.2 | aarch64-macos | samples=5, warmup=50ms, time=200ms`）：
+以下为早期版本在 `lin 0.20.2` 上的历史实测数据（`aarch64-macos | samples=5, warmup=50ms, time=200ms`）：
 
 | 基准项 | 中位数 | +/- | 均值 | 分配字节/次 | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -69,10 +103,9 @@ let res = try loop.Run("You are a helpful assistant.", "Weather in Shanghai?")
 
 ## 已知限制（Known Limitations）
 
-- `AgentLoop` 流式 token 回调计划在 `0.2.0` 支持。
-- `LlmProvider` 默认复用 `llm@0.1.2`（联网调用需由调用方提供 API Key）。
-- `KvBackedMemory` 依赖 `BuildTarget.HAS_FS && BuildTarget.HAS_THREADS`（与 `kv@0.1.0` 对齐）；在 Linux `0.20.2` 下 `std.fs.File.Sync` 仅调用 `fflush`。
-- `WorkflowGraph` 在 `.Next` 分支默认沿第一条出边流转，条件边路由将在后续版本补充。
+- `LlmProvider` 委托 `lin-community/llm >=0.1.4` 发起网络调用（直连 OpenAI、Anthropic 或 Gemini 需由调用方提供 API Key）。
+- `KvBackedMemory` 依赖 `BuildTarget.HAS_FS && BuildTarget.HAS_THREADS`（与 `kv >=0.1.0` 对齐）。
+- `WorkflowGraph` 要求拓扑无环（`Validate` 对环返回 `.CycleDetected`），并行扇出受 `maxParallelConcurrency`（默认 `32`）限制。
 
 ## 本地验证
 
