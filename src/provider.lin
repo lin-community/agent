@@ -1,23 +1,89 @@
-//! Model provider abstraction: `ModelProvider`, `LlmProvider`, and offline `MockProvider`.
+//! Model provider abstraction: `ModelProvider`, `LlmProvider` (OpenAI / Anthropic / Gemini),
+//! streaming event contract, and offline `MockProvider`.
 
 import llm
 
 /// Function signature implementing one non-streaming chat completion turn.
 pub type ChatFn = (llm.ChatRequest) -> llm.ChatResponse ! AgentError
 
+/// Function signature implementing one streaming chat completion turn.
+pub type ChatStreamFn = (llm.ChatRequest, (String) -> Unit) -> llm.ChatResponse ! AgentError
+
+/// Incremental streaming event emitted by `AgentLoop.RunStreaming`.
+pub enum StreamEvent {
+	StepStarted(I64)
+	Token(String)
+	ToolCalled(String, String)
+	Completed(I64, I64, I64)
+	Error(AgentError)
+}
+
+/// Callback invoked for each streaming event during `AgentLoop.RunStreaming`.
+pub type StreamCallback = (StreamEvent) -> Unit
+
+/// Wire protocol family used by `LlmProvider` (curl-free native TLS `llm >= 0.1.4`).
+pub enum LlmProviderKind {
+	OpenAI
+	Anthropic
+	Gemini
+}
+
+def LlmProviderKind: Eq, ToString {
+	pub fun Eq(self, other: LlmProviderKind) -> Bool {
+		match self {
+			.OpenAI => match other {
+				.OpenAI => true
+				_ => false
+			}
+			.Anthropic => match other {
+				.Anthropic => true
+				_ => false
+			}
+			.Gemini => match other {
+				.Gemini => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.OpenAI => "openai"
+			.Anthropic => "anthropic"
+			.Gemini => "gemini"
+		}
+	}
+}
+
+/// Maps an `llm.LlmError` to a structured `AgentError` preserving retryability metadata.
+pub fun MapLlmError(e: llm.LlmError) -> AgentError {
+	let detail = if e.IsRetryable() {
+		"retryable"
+	} else {
+		"non_retryable"
+	}
+	AgentError.WithDetail(.Provider, e.Format(), detail)
+}
+
 /// Pluggable model provider handle consumed by `AgentLoop`.
 ///
-/// Wraps a pure callback closure so providers remain target-independent and
+/// Wraps pure callback closures so providers remain target-independent and
 /// mockable without IO or locks.
 pub struct ModelProvider {
 	pub name: String
 	chatFn: ChatFn
+	streamFn: ?ChatStreamFn = .None
 }
 
 def ModelProvider {
-	/// Builds a `ModelProvider` from a display name and completion callback.
+	/// Builds a `ModelProvider` from a display name and non-streaming completion callback.
 	pub fun FromFn(name: String, fn: ChatFn) -> ModelProvider {
-		ModelProvider{ name: name; chatFn: fn }
+		ModelProvider{ name: name; chatFn: fn; streamFn: .None }
+	}
+
+	/// Builds a `ModelProvider` supporting both non-streaming and incremental token streaming.
+	pub fun FromStreamFn(name: String, chatFn: ChatFn, streamFn: ChatStreamFn) -> ModelProvider {
+		ModelProvider{ name: name; chatFn: chatFn; streamFn: .Some(streamFn) }
 	}
 
 	/// Returns the provider display name.
@@ -25,10 +91,34 @@ def ModelProvider {
 		self.name
 	}
 
+	/// Returns `true` when this provider supplies a native streaming handler.
+	pub fun HasStream(self) -> Bool {
+		match self.streamFn {
+			.Some(_) => true
+			.None => false
+		}
+	}
+
 	/// Executes one chat completion request.
 	pub fun Chat(self, req: llm.ChatRequest) -> llm.ChatResponse ! AgentError {
 		let fn = self.chatFn
 		fn(req)
+	}
+
+	/// Executes one streaming chat completion request, delivering token deltas to `onDelta`.
+	/// Falls back to a single delta from `Chat` when no native stream handler is attached.
+	pub fun ChatStream(self, req: llm.ChatRequest, onDelta: (String) -> Unit) -> llm.ChatResponse ! AgentError {
+		match self.streamFn {
+			.Some(sfn) => sfn(req, onDelta)
+			.None => {
+				let resp = try self.Chat(req)
+				let text = resp.FirstContent()
+				if text.Len() > 0 {
+					onDelta(text)
+				}
+				.Ok(resp)
+			}
+		}
 	}
 }
 
@@ -66,53 +156,121 @@ pub fun BuildToolCallsResponse(model: String, content: String, toolCalls: List[l
 	}
 }
 
-/// Adapter wrapping an `llm.Client` (OpenAI-compatible HTTP/HTTPS endpoint).
+/// Adapter wrapping a curl-free native TLS `llm.Client` (OpenAI, Anthropic, or Gemini).
 pub struct LlmProvider {
 	pub client: llm.Client
 	pub model: String
+	pub kind: LlmProviderKind = .OpenAI
 }
 
 def LlmProvider {
-	/// Creates an `LlmProvider` wrapping an existing `llm.Client` and model name.
+	/// Creates an OpenAI-compatible `LlmProvider` wrapping an existing `llm.Client`.
 	pub fun New(client: llm.Client, model: String) -> LlmProvider {
-		LlmProvider{ client: client; model: model }
+		LlmProvider{ client: client; model: model; kind: .OpenAI }
 	}
 
-	/// Creates an `LlmProvider` from an `llm.ClientConfig` and model name.
+	/// Creates an OpenAI-compatible `LlmProvider` from an `llm.ClientConfig`.
 	pub fun FromConfig(cfg: llm.ClientConfig, model: String) -> LlmProvider {
-		LlmProvider{ client: llm.Client.New(cfg); model: model }
+		LlmProvider{ client: llm.Client.New(cfg); model: model; kind: .OpenAI }
+	}
+
+	/// Creates an OpenAI `LlmProvider` using native TLS 1.3 (`llm >= 0.1.4`).
+	pub fun OpenAI(apiKey: String, model: String) -> LlmProvider {
+		LlmProvider{ client: llm.Client.OpenAI(apiKey); model: model; kind: .OpenAI }
+	}
+
+	/// Creates an Anthropic Messages API `LlmProvider` using native TLS 1.3 (`llm >= 0.1.4`).
+	pub fun Anthropic(apiKey: String, model: String) -> LlmProvider {
+		LlmProvider{ client: llm.Client.Anthropic(apiKey); model: model; kind: .Anthropic }
+	}
+
+	/// Creates a Google Gemini GenerateContent `LlmProvider` validating `model` against traversal.
+	pub fun Gemini(apiKey: String, model: String) -> LlmProvider ! AgentError {
+		if let .Err(e) = llm.ValidateGeminiModelName(model) {
+			return .Err(MapLlmError(e))
+		}
+		.Ok(LlmProvider{ client: llm.Client.Gemini(apiKey); model: model; kind: .Gemini })
 	}
 
 	/// Returns a copy targeting a different model name.
 	pub fun WithModel(self, model: String) -> LlmProvider {
-		LlmProvider{ client: self.client; model: model }
+		LlmProvider{ client: self.client; model: model; kind: self.kind }
 	}
 
-	/// Executes a chat completion request over the network (`HAS_NET`).
+	/// Returns a copy using a different wire protocol family (`OpenAI` / `Anthropic` / `Gemini`).
+	pub fun WithKind(self, kind: LlmProviderKind) -> LlmProvider {
+		LlmProvider{ client: self.client; model: self.model; kind: kind }
+	}
+
+	/// Builds the provider-specific HTTP request specification (target-independent, testable offline).
+	pub fun BuildHttpRequest(self, req: llm.ChatRequest) -> llm.HttpRequestSpec ! AgentError {
+		var effective = req
+		if effective.model.Len() == 0 {
+			effective.model = self.model
+		}
+		match self.kind {
+			.OpenAI => .Ok(self.client.BuildChatHttpRequest(effective))
+			.Anthropic => .Ok(self.client.BuildAnthropicHttpRequest(effective))
+			.Gemini => {
+				match self.client.BuildGeminiHttpRequest(effective) {
+					.Ok(spec) => .Ok(spec)
+					.Err(e) => .Err(MapLlmError(e))
+				}
+			}
+		}
+	}
+
+	/// Executes a non-streaming chat completion request over native TLS (`HAS_NET`).
 	@When(BuildTarget.HAS_NET)
 	pub fun Chat(self, req: llm.ChatRequest) -> llm.ChatResponse ! AgentError {
 		var effective = req
 		if effective.model.Len() == 0 {
 			effective.model = self.model
 		}
-		match self.client.Chat(effective) {
+		let res = match self.kind {
+			.OpenAI => self.client.Chat(effective)
+			.Anthropic => self.client.AnthropicChat(effective)
+			.Gemini => self.client.GeminiGenerate(effective)
+		}
+		match res {
 			.Ok(resp) => .Ok(resp)
-			.Err(e) => {
-				let detail = if e.IsRetryable() {
-					"retryable"
-				} else {
-					"non_retryable"
-				}
-				.Err(AgentError.WithDetail(.Provider, e.Format(), detail))
-			}
+			.Err(e) => .Err(MapLlmError(e))
 		}
 	}
 
-	/// Exposes this `LlmProvider` as a `ModelProvider` (`HAS_NET`).
+	/// Executes an incremental streaming chat completion request over native TLS (`HAS_NET`).
+	@When(BuildTarget.HAS_NET)
+	pub fun ChatStream(self, req: llm.ChatRequest, onDelta: (String) -> Unit) -> llm.ChatResponse ! AgentError {
+		var effective = req
+		if effective.model.Len() == 0 {
+			effective.model = self.model
+		}
+		let res = match self.kind {
+			.OpenAI => self.client.ChatStream(effective, (chunk: llm.ChatChunk) => {
+				let delta = chunk.FirstDeltaContent()
+				if delta.Len() > 0 {
+					onDelta(delta)
+				}
+			})
+			.Anthropic => self.client.AnthropicChatStream(effective, onDelta)
+			.Gemini => self.client.GeminiGenerateStream(effective, onDelta)
+		}
+		match res {
+			.Ok(resp) => .Ok(resp)
+			.Err(e) => .Err(MapLlmError(e))
+		}
+	}
+
+	/// Exposes this `LlmProvider` as a streaming-capable `ModelProvider` (`HAS_NET`).
 	@When(BuildTarget.HAS_NET)
 	pub fun AsProvider(self) -> ModelProvider {
 		let captured = self
-		ModelProvider.FromFn("llm:" + captured.model, (req: llm.ChatRequest) => captured.Chat(req))
+		let label = "llm:" + captured.kind.ToString() + ":" + captured.model
+		ModelProvider.FromStreamFn(
+			label,
+			(req: llm.ChatRequest) => captured.Chat(req),
+			(req: llm.ChatRequest, onDelta: (String) -> Unit) => captured.ChatStream(req, onDelta),
+		)
 	}
 }
 
@@ -120,6 +278,8 @@ struct MockTurn {
 	isError: Bool
 	response: llm.ChatResponse
 	error: AgentError
+	streamChunks: List[String]
+	hasMidStreamError: Bool
 }
 
 struct MockProviderState {
@@ -135,7 +295,7 @@ struct MockProviderState {
 /// Deterministic, concurrency-safe scripted provider for offline CI and tests.
 ///
 /// Shares mutable queue state behind a `Channel[Bool]` mutex so concurrent
-/// coroutines can safely call `Chat` and inspect recorded requests.
+/// coroutines can safely call `Chat` / `ChatStream` and inspect recorded requests.
 pub struct MockProvider {
 	state: ^MockProviderState
 	lock: Channel[Bool]
@@ -146,6 +306,8 @@ fun EmptyMockTurn() -> MockTurn {
 		isError: false
 		response: BuildTextResponse("mock", "")
 		error: AgentError.New(.Provider, "")
+		streamChunks: []
+		hasMidStreamError: false
 	}
 }
 
@@ -167,13 +329,52 @@ def MockProvider {
 	/// Enqueues a scripted `llm.ChatResponse`.
 	pub fun PushResponse(self, resp: llm.ChatResponse) {
 		LockAgent(self.lock)
-		(*self.state).queue.Push(MockTurn{ isError: false; response: resp; error: AgentError.New(.Provider, "") })
+		(*self.state).queue.Push(MockTurn{
+			isError: false
+			response: resp
+			error: AgentError.New(.Provider, "")
+			streamChunks: []
+			hasMidStreamError: false
+		})
 		UnlockAgent(self.lock)
 	}
 
 	/// Enqueues a scripted assistant text reply.
 	pub fun PushText(self, content: String) {
 		self.PushResponse(BuildTextResponse("mock", content))
+	}
+
+	/// Enqueues a scripted streaming turn emitting `chunks` one-by-one to `onDelta`.
+	pub fun PushStreamChunks(self, chunks: List[String]) {
+		let sb = StringBuilder.New()
+		var i: I64 = 0
+		for i < chunks.Len() {
+			sb.Append(chunks[i])
+			i += 1
+		}
+		let resp = BuildTextResponse("mock", sb.Build())
+		LockAgent(self.lock)
+		(*self.state).queue.Push(MockTurn{
+			isError: false
+			response: resp
+			error: AgentError.New(.Provider, "")
+			streamChunks: chunks
+			hasMidStreamError: false
+		})
+		UnlockAgent(self.lock)
+	}
+
+	/// Enqueues a scripted streaming turn that emits `chunks` and then fails mid-stream with `err`.
+	pub fun PushStreamChunksWithError(self, chunks: List[String], err: AgentError) {
+		LockAgent(self.lock)
+		(*self.state).queue.Push(MockTurn{
+			isError: false
+			response: BuildTextResponse("mock", "")
+			error: err
+			streamChunks: chunks
+			hasMidStreamError: true
+		})
+		UnlockAgent(self.lock)
 	}
 
 	/// Enqueues a scripted assistant tool-call turn.
@@ -184,7 +385,13 @@ def MockProvider {
 	/// Enqueues a scripted provider error.
 	pub fun PushError(self, err: AgentError) {
 		LockAgent(self.lock)
-		(*self.state).queue.Push(MockTurn{ isError: true; response: BuildTextResponse("mock", ""); error: err })
+		(*self.state).queue.Push(MockTurn{
+			isError: true
+			response: BuildTextResponse("mock", "")
+			error: err
+			streamChunks: []
+			hasMidStreamError: false
+		})
 		UnlockAgent(self.lock)
 	}
 
@@ -196,6 +403,8 @@ def MockProvider {
 			isError: false
 			response: BuildTextResponse("mock", content)
 			error: AgentError.New(.Provider, "")
+			streamChunks: []
+			hasMidStreamError: false
 		}
 		UnlockAgent(self.lock)
 	}
@@ -207,8 +416,7 @@ def MockProvider {
 		UnlockAgent(self.lock)
 	}
 
-	/// Returns the next scripted turn and records `req`.
-	pub fun Chat(self, req: llm.ChatRequest) -> llm.ChatResponse ! AgentError {
+	fun NextTurn(self, req: llm.ChatRequest) -> MockTurn ! AgentError {
 		LockAgent(self.lock)
 		let st = self.state
 		(*st).recorded.Push(req)
@@ -233,16 +441,50 @@ def MockProvider {
 		if !hasTurn {
 			return .Err(AgentError.New(.Provider, "mock provider queue exhausted"))
 		}
-		if turn.isError {
+		.Ok(turn)
+	}
+
+	/// Returns the next scripted turn and records `req`.
+	pub fun Chat(self, req: llm.ChatRequest) -> llm.ChatResponse ! AgentError {
+		let turn = try self.NextTurn(req)
+		if turn.isError || turn.hasMidStreamError {
 			return .Err(turn.error)
 		}
 		.Ok(turn.response)
 	}
 
-	/// Exposes this `MockProvider` as a `ModelProvider`.
+	/// Executes the next scripted turn in streaming mode, invoking `onDelta` per chunk.
+	pub fun ChatStream(self, req: llm.ChatRequest, onDelta: (String) -> Unit) -> llm.ChatResponse ! AgentError {
+		let turn = try self.NextTurn(req)
+		if turn.isError {
+			return .Err(turn.error)
+		}
+		if turn.streamChunks.Len() > 0 {
+			var i: I64 = 0
+			for i < turn.streamChunks.Len() {
+				onDelta(turn.streamChunks[i])
+				i += 1
+			}
+		} else {
+			let txt = turn.response.FirstContent()
+			if txt.Len() > 0 {
+				onDelta(txt)
+			}
+		}
+		if turn.hasMidStreamError {
+			return .Err(turn.error)
+		}
+		.Ok(turn.response)
+	}
+
+	/// Exposes this `MockProvider` as a streaming-capable `ModelProvider`.
 	pub fun AsProvider(self) -> ModelProvider {
 		let captured = self
-		ModelProvider.FromFn("mock", (req: llm.ChatRequest) => captured.Chat(req))
+		ModelProvider.FromStreamFn(
+			"mock",
+			(req: llm.ChatRequest) => captured.Chat(req),
+			(req: llm.ChatRequest, onDelta: (String) -> Unit) => captured.ChatStream(req, onDelta),
+		)
 	}
 
 	/// Returns total number of calls received.

@@ -1,0 +1,367 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import llm
+import std.strings
+import std.testing
+import std.time
+
+@Test
+fun TestMultiProviderAdaptersOpenAiAnthropicGemini(t: ^testing.Test) {
+	let msgs: List[llm.ChatMessage] = [llm.ChatMessage.User("hello")]
+	let req = llm.ChatRequest.New("", msgs)
+
+	// OpenAI
+	let oai = LlmProvider.OpenAI("sk-test-oai", "gpt-4o-mini")
+	t.Equal(oai.kind.ToString(), "openai")
+	match oai.BuildHttpRequest(req) {
+		.Ok(spec) => {
+			t.Assert(spec.url.Contains("chat/completions"), "OpenAI endpoint")
+			t.Assert(spec.body.Contains("gpt-4o-mini"), "OpenAI model injected")
+		}
+		.Err(e) => t.Fail("OpenAI BuildHttpRequest: " + e.ToString())
+	}
+
+	// Anthropic Messages API
+	let ant = LlmProvider.Anthropic("sk-ant-test", "claude-sonnet-4-20250514")
+	t.Equal(ant.kind.ToString(), "anthropic")
+	match ant.BuildHttpRequest(req) {
+		.Ok(spec) => {
+			t.Assert(spec.url.Contains("messages"), "Anthropic /messages endpoint")
+			t.Assert(spec.headers.Has("x-api-key"), "Anthropic x-api-key header")
+			t.Assert(spec.body.Contains("claude-sonnet-4-20250514"), "Anthropic model injected")
+		}
+		.Err(e) => t.Fail("Anthropic BuildHttpRequest: " + e.ToString())
+	}
+
+	// Gemini GenerateContent API + traversal rejection
+	_ = t.AssertErr(LlmProvider.Gemini("AIza-test", "../evil"))
+	let gem = match LlmProvider.Gemini("AIza-test", "gemini-2.0-flash") {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail("Gemini constructor: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(gem.kind.ToString(), "gemini")
+	match gem.BuildHttpRequest(req) {
+		.Ok(spec) => {
+			t.Assert(spec.url.Contains("gemini-2.0-flash"), "Gemini model URL")
+			t.Assert(spec.headers.Has("x-goog-api-key"), "Gemini API key header")
+		}
+		.Err(e) => t.Fail("Gemini BuildHttpRequest: " + e.ToString())
+	}
+
+	// Retryable vs non-retryable error detail mapping.
+	let nonRetry = MapLlmError(llm.LlmError.InvalidConfig("invalid key"))
+	t.Equal(nonRetry.detail, "non_retryable")
+	let retryErr = MapLlmError(llm.LlmError.Transport("connection reset"))
+	t.Equal(retryErr.detail, "retryable")
+}
+
+@Test
+fun TestStreamingCallbacksMidStreamErrorAndBudgetAbort(t: ^testing.Test) {
+	// 1. Happy path incremental streaming with StepStarted, Token x3, ToolCalled, Completed.
+	let mock = MockProvider.New()
+	let tc = llm.ToolCall{
+		id: "call_1"
+		kind: "function"
+		function: llm.ToolCallFunction{ name: "echo_tool"; arguments: #"{"msg":"hi"}"# }
+	}
+	mock.PushToolCalls("", [tc])
+	mock.PushStreamChunks(["Hel", "lo, ", "world!"])
+
+	let tools = ToolRegistry.New()
+	_ = tools.Register(
+		ToolSpec{
+			name: "echo_tool"
+			description: "echo"
+			schemaJson: ""
+			riskLevel: 0
+		},
+		(args: String) => .Ok("echo:" + args),
+	)
+	let ag = AgentLoop.New(mock.AsProvider(), tools, PolicyGuard.New(), AgentBudgets.Default())
+	let tokens = box List[String].New()
+	let sawStep = box false
+	let sawTool = box false
+	let sawDone = box false
+
+	let res = match ag.RunStream("sys", "usr", (ev: StreamEvent) => {
+		match ev {
+			.StepStarted(_) => {
+				*sawStep = true
+			}
+			.Token(tok) => {
+				(*tokens).Push(tok)
+			}
+			.ToolCalled(name, _) => {
+				if name == "echo_tool" {
+					*sawTool = true
+				}
+			}
+			.Completed(_, _, _) => {
+				*sawDone = true
+			}
+			.Error(_) => {}
+		}
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("RunStream failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(*sawStep, "StepStarted emitted")
+	t.Assert(*sawTool, "ToolCalled emitted")
+	t.Assert(*sawDone, "Completed emitted")
+	t.Equal((*tokens).Len(), 3)
+	t.Equal(res.output, "Hello, world!")
+
+	// 2. Mid-stream provider error propagates cleanly.
+	let errMock = MockProvider.New()
+	errMock.PushStreamChunksWithError(["part1"], AgentError.New(.Provider, "stream reset"))
+	let errAg = AgentLoop.New(errMock.AsProvider(), ToolRegistry.New(), PolicyGuard.New(), AgentBudgets.Default())
+	let sawErr = box false
+	match errAg.RunStream("", "go", (ev: StreamEvent) => {
+		match ev {
+			.Error(_) => {
+				*sawErr = true
+			}
+			_ => {}
+		}
+	}) {
+		.Ok(_) => t.Fail("expected mid-stream Provider error")
+		.Err(e) => t.Assert(e.kind == .Provider && *sawErr, "mid-stream error surfaced")
+	}
+
+	// 3. Real-time mid-stream tiktoken budget abort (stops emitting tokens immediately!).
+	let bigMock = MockProvider.New()
+	bigMock.PushStreamChunks(["one ", "two three four five six ", "seven eight nine ten eleven twelve"])
+	let tightBudgets = AgentBudgets{
+		maxSteps: 2
+		maxToolCalls: 0
+		maxTotalTokens: 12
+		toolTimeoutMs: 1000
+	}
+	let budgetAg = AgentLoop.New(bigMock.AsProvider(), ToolRegistry.New(), PolicyGuard.New(), tightBudgets)
+	let forwardedCount = box 0
+	let sawBudgetErr = box false
+	match budgetAg.RunStream("", "hi", (ev: StreamEvent) => {
+		match ev {
+			.Token(_) => {
+				*forwardedCount += 1
+			}
+			.Error(e) => {
+				if e.kind == .BudgetExceeded {
+					*sawBudgetErr = true
+				}
+			}
+			_ => {}
+		}
+	}) {
+		.Ok(_) => t.Fail("expected mid-stream BudgetExceeded abort")
+		.Err(e) => {
+			t.Assert(e.kind == .BudgetExceeded, "BudgetExceeded returned")
+			t.Assert(*sawBudgetErr, "Error(BudgetExceeded) event emitted")
+			t.Assert(*forwardedCount < 3, "aborted before forwarding all 3 chunks")
+		}
+	}
+}
+
+@Test
+fun TestWorkflowConditionalBranchingFailClosed(t: ^testing.Test) {
+	var wf = WorkflowGraph.New()
+	_ = wf.AddNode("start", (st: WorkflowState) => .Ok(.Next(st)))
+	_ = wf.AddNode("high", (st: WorkflowState) => {
+		let s = st
+		s.values.Set("route", "high")
+		.Ok(.Done(s))
+	})
+	_ = wf.AddNode("low", (st: WorkflowState) => {
+		let s = st
+		s.values.Set("route", "low")
+		.Ok(.Done(s))
+	})
+	// Invalid predicate syntax rejected immediately.
+	_ = t.AssertErr(wf.AddConditionalEdge("start", "tier ===", "high"))
+	_ = t.AssertOk(wf.AddConditionalEdge("start", #"tier == "high""#, "high"))
+	_ = t.AssertOk(wf.AddConditionalEdge("start", #"tier == "low""#, "low"))
+
+	let hiSt = WorkflowState{}
+	hiSt.values.Set("tier", "high")
+	match wf.Run("start", hiSt) {
+		.Ok(r) => t.Equal(r.values.Get("route"), .Some("high"))
+		.Err(e) => t.Fail("high branch failed: " + e.ToString())
+	}
+
+	// No matching branch fails closed!
+	let unkSt = WorkflowState{}
+	unkSt.values.Set("tier", "unknown")
+	_ = t.AssertErr(wf.Run("start", unkSt))
+
+	// Non-Bool predicate fails closed!
+	var badWf = WorkflowGraph.New()
+	_ = badWf.AddNode("a", (st: WorkflowState) => .Ok(.Next(st)))
+	_ = badWf.AddNode("b", (st: WorkflowState) => .Ok(.Done(st)))
+	_ = t.AssertOk(badWf.AddConditionalEdge("a", #""not-a-bool""#, "b"))
+	match badWf.Run("a", WorkflowState{}) {
+		.Ok(_) => t.Fail("expected ToolDenied for non-Bool predicate")
+		.Err(e) => t.Assert(e.kind == .ToolDenied, "non-Bool predicate fail-closed")
+	}
+
+	// Cycle introduced via conditional edge caught by Validate().
+	_ = t.AssertOk(wf.AddConditionalEdge("high", "true", "start"))
+	match wf.Validate() {
+		.Ok(_) => t.Fail("expected CycleDetected")
+		.Err(e) => t.Assert(e.kind == .CycleDetected, "conditional cycle caught")
+	}
+}
+
+@Test
+fun TestWorkflowParallelFanOutDeterministicAndPolicies(t: ^testing.Test) {
+	var wf = WorkflowGraph.New()
+	_ = wf.AddNode("slow_first", (st: WorkflowState) => {
+		time.SleepMillis(25)
+		let s = st
+		s.values.Set("k_a", "from_a")
+		s.values.Set("winner", "first")
+		.Ok(.Done(s))
+	})
+	_ = wf.AddNode("fast_second", (st: WorkflowState) => {
+		let s = st
+		s.values.Set("k_b", "from_b")
+		s.values.Set("winner", "second")
+		.Ok(.Done(s))
+	})
+	_ = wf.AddNode("third_fail", (st: WorkflowState) => {
+		_ = st
+		.Err(AgentError.New(.Provider, "boom"))
+	})
+
+	// 1. Out-of-order completion still merges deterministically in target order!
+	let okRes = match wf.RunParallel(
+		ParallelFanOutConfig{
+			targets: ["slow_first", "fast_second"]
+			maxConcurrency: 2
+			errorPolicy: .FailFast
+		},
+		WorkflowState{},
+	) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("RunParallel ok failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(okRes.branches.Len(), 2)
+	t.Equal(okRes.merged.trace[0], "slow_first")
+	t.Equal(okRes.merged.trace[1], "fast_second")
+	t.Equal(okRes.merged.values.Get("winner"), .Some("second"))
+
+	// 2. FailFast returns error.
+	_ = t.AssertErr(wf.RunParallel(
+		ParallelFanOutConfig{
+			targets: ["slow_first", "third_fail"]
+			maxConcurrency: 2
+			errorPolicy: .FailFast
+		},
+		WorkflowState{},
+	))
+
+	// 3. CollectErrors gathers branch error while preserving succeeded branches.
+	let colRes = match wf.RunParallel(
+		ParallelFanOutConfig{
+			targets: ["fast_second", "third_fail"]
+			maxConcurrency: 2
+			errorPolicy: .CollectErrors
+		},
+		WorkflowState{},
+	) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("CollectErrors should not fail outright: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(colRes.errors.Len(), 1)
+	t.Equal(colRes.merged.values.Get("k_b"), .Some("from_b"))
+}
+
+@Test
+fun TestWorkflowHitlCheckpointRoundTripAndExactOnce(t: ^testing.Test) {
+	let prepCount = box atomic.I64.New(0)
+	let execCount = box atomic.I64.New(0)
+
+	var wf = WorkflowGraph.New()
+	_ = wf.AddNode("prep", (st: WorkflowState) => {
+		_ = (*prepCount).FetchAdd(1)
+		let s = st
+		s.values.Set("amount", "100")
+		.Ok(.Next(s))
+	})
+	_ = wf.AddNode("transfer", (st: WorkflowState) => {
+		_ = (*execCount).FetchAdd(1)
+		let s = st
+		let amt = match s.values.Get("amount") {
+			.Some(a) => a
+			.None => "0"
+		}
+		s.values.Set("executed", "yes:" + amt)
+		.Ok(.Done(s))
+	})
+	_ = wf.AddEdge("prep", "transfer")
+	_ = wf.AddApprovalGate("transfer", "needs CFO sign-off")
+
+	let paused = match wf.Run("prep", WorkflowState{}) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Run failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(paused.paused, "paused at transfer gate")
+	t.Equal((*prepCount).Load(), 1)
+	t.Equal((*execCount).Load(), 0)
+
+	// Serialize -> deserialize checkpoint JSON.
+	let ckpt = match WorkflowCheckpoint.FromPausedState(paused) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("FromPausedState: " + e.ToString())
+			return
+		}
+	}
+	let rawJson = ckpt.ToJson()
+	let restored = match WorkflowCheckpoint.FromJson(rawJson) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("FromJson: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(restored.resumeNode, "transfer")
+	t.Equal(restored.completedNodes.Len(), 1)
+	t.Equal(restored.completedNodes[0], "prep")
+
+	// Reject fails cleanly without executing transfer.
+	match wf.ResumeWithDecision(restored, .Reject("denied by CFO")) {
+		.Ok(_) => t.Fail("expected ApprovalRequired on Reject")
+		.Err(e) => t.Assert(e.kind == .ApprovalRequired, "Reject -> ApprovalRequired")
+	}
+	t.Equal((*execCount).Load(), 0)
+
+	// ModifyAndApprove overrides input and runs transfer WITHOUT re-running prep!
+	let overrides: Map[String, String] = [:]
+	overrides.Set("amount", "50")
+	let finalSt = match wf.ResumeWithDecision(restored, .ModifyAndApprove(overrides)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("ModifyAndApprove failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(finalSt.values.Get("executed"), .Some("yes:50"))
+	t.Equal((*prepCount).Load(), 1)
+	t.Equal((*execCount).Load(), 1)
+}

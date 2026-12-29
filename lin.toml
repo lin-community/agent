@@ -8,7 +8,7 @@ description_zh = "纯 Lin AI Agent 编排引擎：支持多轮 ReAct 工具调�
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/llm" = ">=0.1.2"
+"lin-community/llm" = ">=0.1.4"
 "lin-community/mcp" = ">=0.1.0"
 vec_index = { pkg = "lin-community/vec-index", version = ">=0.1.0" }
 "lin-community/tiktoken" = ">=0.1.0"
