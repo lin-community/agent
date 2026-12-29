@@ -16,7 +16,7 @@ pub struct ToolSpec {
 }
 
 /// Callback executed when a validated tool call is dispatched.
-pub type ToolFn = (String) -> String ! AgentError
+pub alias ToolFn = (String) -> String ! AgentError
 
 /// Resource budgets enforced by `ToolRegistry`.
 pub struct ToolLimits {

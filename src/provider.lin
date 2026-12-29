@@ -4,10 +4,10 @@
 import llm
 
 /// Function signature implementing one non-streaming chat completion turn.
-pub type ChatFn = (llm.ChatRequest) -> llm.ChatResponse ! AgentError
+pub alias ChatFn = (llm.ChatRequest) -> llm.ChatResponse ! AgentError
 
 /// Function signature implementing one streaming chat completion turn.
-pub type ChatStreamFn = (llm.ChatRequest, (String) -> Unit) -> llm.ChatResponse ! AgentError
+pub alias ChatStreamFn = (llm.ChatRequest, (String) -> Unit) -> llm.ChatResponse ! AgentError
 
 /// Incremental streaming event emitted by `AgentLoop.RunStreaming`.
 pub enum StreamEvent {
@@ -19,7 +19,7 @@ pub enum StreamEvent {
 }
 
 /// Callback invoked for each streaming event during `AgentLoop.RunStreaming`.
-pub type StreamCallback = (StreamEvent) -> Unit
+pub alias StreamCallback = (StreamEvent) -> Unit
 
 /// Wire protocol family used by `LlmProvider` (curl-free native TLS `llm >= 0.1.4`).
 pub enum LlmProviderKind {

@@ -32,7 +32,7 @@ pub enum NodeOutcome {
 }
 
 /// Node handler executed outside any lock (P8).
-pub type NodeHandler = (WorkflowState) -> NodeOutcome ! AgentError
+pub alias NodeHandler = (WorkflowState) -> NodeOutcome ! AgentError
 
 /// Convenience helper for handlers that pause execution for human approval.
 pub fun PauseStateForApproval(state: WorkflowState, reason: String) -> NodeOutcome {
