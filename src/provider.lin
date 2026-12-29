@@ -21,7 +21,7 @@ pub enum StreamEvent {
 /// Callback invoked for each streaming event during `AgentLoop.RunStreaming`.
 pub alias StreamCallback = (StreamEvent) -> Unit
 
-/// Wire protocol family used by `LlmProvider` (curl-free native TLS `llm >= 0.1.4`).
+/// Wire protocol family used by `LlmProvider` (pure-Lin native TLS `llm >= 0.1.4`).
 pub enum LlmProviderKind {
 	OpenAI
 	Anthropic
@@ -156,7 +156,7 @@ pub fun BuildToolCallsResponse(model: String, content: String, toolCalls: List[l
 	}
 }
 
-/// Adapter wrapping a curl-free native TLS `llm.Client` (OpenAI, Anthropic, or Gemini).
+/// Adapter wrapping a pure-Lin native TLS `llm.Client` (OpenAI, Anthropic, or Gemini).
 pub struct LlmProvider {
 	pub client: llm.Client
 	pub model: String
