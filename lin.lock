@@ -60,9 +60,9 @@ registry = "https://linlang-dev.github.io/packages"
 name = "llm"
 git = "https://github.com/lin-community/llm.git"
 requested = "version:>=0.1.4"
-rev = "80b3c4388226ae6d5155c7a8e6ff7dafda41f262"
+rev = "0a1d8daf2599a8bb9fb77bb08df397b9cddb3f62"
 pkg = "lin-community/llm"
-version = "0.1.5"
+version = "0.1.6"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["tls"]
 
@@ -70,9 +70,9 @@ deps = ["tls"]
 name = "mcp"
 git = "https://github.com/lin-community/mcp.git"
 requested = "version:>=0.1.0"
-rev = "cc48ba7cd14e086f0a9429db01aca075bd2465ed"
+rev = "3dc6a98b63ac1f11b34275c601697eb4c3f6a3e2"
 pkg = "lin-community/mcp"
-version = "0.1.5"
+version = "0.1.6"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["json_schema", "smart_http"]
 
@@ -80,9 +80,9 @@ deps = ["json_schema", "smart_http"]
 name = "pqc"
 git = "https://github.com/lin-community/pqc.git"
 requested = "version:>=0.2.0"
-rev = "939c358811a8096697d6f5caa7dcfd3170ac566c"
+rev = "7ad1b2a838d594cedea23315a9287a87c4056cef"
 pkg = "lin-community/pqc"
-version = "0.2.3"
+version = "0.2.4"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -107,9 +107,9 @@ registry = "https://linlang-dev.github.io/packages"
 name = "smart_http"
 git = "https://github.com/lin-community/smart-http.git"
 requested = "version:^0.2.0"
-rev = "f67dfe25ef2a9898e4ac0188f19702a2b45becf7"
+rev = "96c91969b31eeda6efb90fd9ec5491d0ca57e595"
 pkg = "lin-community/smart-http"
-version = "0.2.0"
+version = "0.2.2"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes", "smart_socket"]
 
@@ -117,9 +117,9 @@ deps = ["bytes", "smart_socket"]
 name = "smart_socket"
 git = "https://github.com/lin-community/smart-socket.git"
 requested = "version:>=0.2.6"
-rev = "03b5ff32458127ae9af552a075b706a99e682168"
+rev = "a17cdfdb84d2a254bf62c1497fcb84268388d360"
 pkg = "lin-community/smart-socket"
-version = "0.2.6"
+version = "0.2.7"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
