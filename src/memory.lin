@@ -301,6 +301,20 @@ def RagMemory {
 			return .Ok("")
 		}
 		let docCount = self.docIds.Len()
+		if hits.Len() == 1 {
+			let slot = hits[0].id
+			if slot >= 0 && slot < docCount {
+				let text = self.docTexts[slot]
+				if text.Len() == 0 {
+					return .Ok("")
+				}
+				if self.docTokens[slot] <= self.maxTokens {
+					return .Ok(text)
+				}
+				return TruncateTokensSafe(self.encoder, text, self.maxTokens)
+			}
+			return .Ok("")
+		}
 		var estBytes: I64 = 0
 		var k: I64 = 0
 		for k < hits.Len() {

@@ -1,19 +1,19 @@
-//! Single-threaded no-op mutex used on non-threaded targets such as `wasm32-wasi`.
+//! Single-threaded zero-overhead state lock used on non-threaded targets such as `wasm32-wasi`.
 
 @file:When(!BuildTarget.HAS_THREADS)
 
-struct AgentLock {
-	dummy: Bool
+struct StateLock[T] {
+	cell: ^T
 }
 
-fun NewAgentLock() -> AgentLock {
-	AgentLock{ dummy: false }
-}
+def[T] StateLock[T] {
+	@Inline
+	fun New(init: T) -> StateLock[T] {
+		StateLock[T]{ cell: box init }
+	}
 
-fun LockAgent(lock: AgentLock) {
-	_ = lock.dummy
-}
-
-fun UnlockAgent(lock: AgentLock) {
-	_ = lock.dummy
+	@Inline
+	fun With[R](self, f: (^T) -> R) -> R {
+		f(self.cell)
+	}
 }

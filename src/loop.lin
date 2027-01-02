@@ -71,6 +71,7 @@ fun MakeEncoder() -> ?tiktoken.BpeEncoder {
 	}
 }
 
+@Inline
 fun LoopCountTokens(encoderOpt: ?tiktoken.BpeEncoder, text: String) -> I64 ! AgentError {
 	match encoderOpt {
 		.Some(enc) => CountTokensSafe(enc, text)
@@ -78,6 +79,7 @@ fun LoopCountTokens(encoderOpt: ?tiktoken.BpeEncoder, text: String) -> I64 ! Age
 	}
 }
 
+@Inline
 fun LoopClipToolOutputAndCount(
 	encoderOpt: ?tiktoken.BpeEncoder,
 	raw: String,
@@ -99,6 +101,71 @@ fun MakeJitterRng(jitterSeed: ?U64) -> rand.Rng {
 			.Err(_) => rand.Rng.New()
 		}
 	}
+}
+
+fun BuildEffectiveSystem(systemPrompt: String, memoryContext: String) -> String {
+	if memoryContext.Len() == 0 {
+		return systemPrompt
+	}
+	if systemPrompt.Len() > 0 {
+		return systemPrompt + "\n\nContext:\n" + memoryContext
+	}
+	"Context:\n" + memoryContext
+}
+
+fun InitLoopConversation(
+	encoderOpt: ?tiktoken.BpeEncoder,
+	budgets: AgentBudgets,
+	systemPrompt: String,
+	userPrompt: String,
+	memoryContext: String,
+	messages: List[llm.ChatMessage],
+	trace: List[AgentTraceStep],
+) -> I64 ! AgentError {
+	let effectiveSystem = BuildEffectiveSystem(systemPrompt, memoryContext)
+	var totalTokens: I64 = 0
+	if effectiveSystem.Len() > 0 {
+		let sysTokens = try LoopCountTokens(encoderOpt, effectiveSystem)
+		totalTokens += sysTokens
+		if totalTokens > budgets.maxTotalTokens {
+			return .Err(AgentError.New(.BudgetExceeded, "system prompt exceeds maxTotalTokens"))
+		}
+		messages.Push(llm.ChatMessage.System(effectiveSystem))
+		trace.Push(AgentTraceStep{
+			step: 0
+			kind: "system"
+			content: ClipUtf8Bytes(effectiveSystem, 512)
+			tokens: sysTokens
+		})
+	}
+	let userTokens = try LoopCountTokens(encoderOpt, userPrompt)
+	totalTokens += userTokens
+	if totalTokens > budgets.maxTotalTokens {
+		return .Err(AgentError.New(.BudgetExceeded, "user prompt exceeds maxTotalTokens"))
+	}
+	messages.Push(llm.ChatMessage.User(userPrompt))
+	trace.Push(AgentTraceStep{
+		step: 0
+		kind: "user"
+		content: ClipUtf8Bytes(userPrompt, 512)
+		tokens: userTokens
+	})
+	.Ok(totalTokens)
+}
+
+fun CountAssistantTurnTokens(
+	encoderOpt: ?tiktoken.BpeEncoder,
+	content: String,
+	calls: List[llm.ToolCall],
+) -> I64 ! AgentError {
+	var tokens = try LoopCountTokens(encoderOpt, content)
+	var ci: I64 = 0
+	for ci < calls.Len() {
+		tokens += try LoopCountTokens(encoderOpt, calls[ci].function.name)
+		tokens += try LoopCountTokens(encoderOpt, calls[ci].function.arguments)
+		ci += 1
+	}
+	.Ok(tokens)
 }
 
 fun CallProviderWithResilience(
@@ -230,49 +297,18 @@ def AgentLoop {
 		memoryContext: String,
 	) -> AgentResult ! AgentError {
 		try self.budgets.Validate()
-		let effectiveSystem = if memoryContext.Len() > 0 {
-			if systemPrompt.Len() > 0 {
-				systemPrompt + "\n\nContext:\n" + memoryContext
-			} else {
-				"Context:\n" + memoryContext
-			}
-		} else {
-			systemPrompt
-		}
-
-		let messages: List[llm.ChatMessage] = List[llm.ChatMessage].WithCapacity(8)
-		let trace: List[AgentTraceStep] = List[AgentTraceStep].WithCapacity(8)
-		var totalTokens: I64 = 0
-
-		if effectiveSystem.Len() > 0 {
-			let sysTokens = try LoopCountTokens(self.encoder, effectiveSystem)
-			totalTokens += sysTokens
-			if totalTokens > self.budgets.maxTotalTokens {
-				return .Err(AgentError.New(.BudgetExceeded, "system prompt exceeds maxTotalTokens"))
-			}
-			messages.Push(llm.ChatMessage.System(effectiveSystem))
-			trace.Push(AgentTraceStep{
-				step: 0
-				kind: "system"
-				content: ClipUtf8Bytes(effectiveSystem, 512)
-				tokens: sysTokens
-			})
-		}
-
-		let userTokens = try LoopCountTokens(self.encoder, userPrompt)
-		totalTokens += userTokens
-		if totalTokens > self.budgets.maxTotalTokens {
-			return .Err(AgentError.New(.BudgetExceeded, "user prompt exceeds maxTotalTokens"))
-		}
-		messages.Push(llm.ChatMessage.User(userPrompt))
-		trace.Push(AgentTraceStep{
-			step: 0
-			kind: "user"
-			content: ClipUtf8Bytes(userPrompt, 512)
-			tokens: userTokens
-		})
-
-		let llmTools = self.tools.ToLlmTools()
+		let messages = List[llm.ChatMessage].WithCapacity(16)
+		let trace = List[AgentTraceStep].WithCapacity(16)
+		var totalTokens = try InitLoopConversation(
+			self.encoder,
+			self.budgets,
+			systemPrompt,
+			userPrompt,
+			memoryContext,
+			messages,
+			trace,
+		)
+		let llmTools = self.tools.LlmToolsSnapshot()
 		var toolCallsCount: I64 = 0
 		var step: I64 = 1
 
@@ -290,14 +326,7 @@ def AgentLoop {
 			)
 			let content = resp.FirstContent()
 			let calls = resp.FirstToolCalls()
-
-			var assistantTokens = try LoopCountTokens(self.encoder, content)
-			var ci: I64 = 0
-			for ci < calls.Len() {
-				assistantTokens += try LoopCountTokens(self.encoder, calls[ci].function.name)
-				assistantTokens += try LoopCountTokens(self.encoder, calls[ci].function.arguments)
-				ci += 1
-			}
+			let assistantTokens = try CountAssistantTurnTokens(self.encoder, content, calls)
 			totalTokens += assistantTokens
 			if totalTokens > self.budgets.maxTotalTokens {
 				return .Err(AgentError.New(.BudgetExceeded, "maxTotalTokens exceeded"))
@@ -335,10 +364,9 @@ def AgentLoop {
 				if toolCallsCount > self.budgets.maxToolCalls {
 					return .Err(AgentError.New(.BudgetExceeded, "maxToolCalls exceeded"))
 				}
-				let toolName = tc.function.name
-				let argsJson = tc.function.arguments
-				let resolved = try self.tools.ResolveForCall(toolName)
+				let resolved = try self.tools.ResolveForCall(tc.function.name)
 				let spec = resolved.entry.spec
+				let argsJson = tc.function.arguments
 				try self.guard.Check(spec.name, argsJson, spec.riskLevel)
 				let rawOut = try InvokeResolvedTool(resolved, spec.name, argsJson)
 				try self.guard.CheckOutput(spec.name, rawOut, spec.riskLevel)
@@ -348,19 +376,17 @@ def AgentLoop {
 					self.opts.maxToolOutputBytes,
 					self.opts.maxToolOutputTokens,
 				)
-				let clippedOut = clippedPair.0
-				let toolTokens = clippedPair.1
-				totalTokens += toolTokens
+				totalTokens += clippedPair.1
 				if totalTokens > self.budgets.maxTotalTokens {
 					return .Err(AgentError.New(.BudgetExceeded, "maxTotalTokens exceeded after tool output"))
 				}
-				messages.Push(llm.ChatMessage.Tool(tc.id, clippedOut))
+				messages.Push(llm.ChatMessage.Tool(tc.id, clippedPair.0))
 				trace.Push(AgentTraceStep{
 					step: step
 					kind: "tool"
 					toolName: spec.name
-					content: ClipUtf8Bytes(clippedOut, 512)
-					tokens: toolTokens
+					content: ClipUtf8Bytes(clippedPair.0, 512)
+					tokens: clippedPair.1
 				})
 				i += 1
 			}
@@ -368,237 +394,6 @@ def AgentLoop {
 		}
 
 		.Err(AgentError.New(.BudgetExceeded, "maxSteps exceeded"))
-	}
-
-	/// Runs the ReAct loop with real-time `StreamEvent` callbacks and mid-stream
-	/// `tiktoken` / byte budget fail-closed abort protection.
-	pub fun RunStream(
-		self,
-		systemPrompt: String,
-		userPrompt: String,
-		onEvent: StreamCallback,
-	) -> AgentResult ! AgentError {
-		self.RunStreaming(systemPrompt, userPrompt, "", onEvent)
-	}
-
-	/// Runs the ReAct loop with optional RAG `memoryContext`, incremental `StreamEvent`
-	/// callbacks, and real-time mid-stream budget abort.
-	pub fun RunStreaming(
-		self,
-		systemPrompt: String,
-		userPrompt: String,
-		memoryContext: String,
-		onEvent: StreamCallback,
-	) -> AgentResult ! AgentError {
-		try self.budgets.Validate()
-		let effectiveSystem = if memoryContext.Len() > 0 {
-			if systemPrompt.Len() > 0 {
-				systemPrompt + "\n\nContext:\n" + memoryContext
-			} else {
-				"Context:\n" + memoryContext
-			}
-		} else {
-			systemPrompt
-		}
-
-		let messages: List[llm.ChatMessage] = List[llm.ChatMessage].WithCapacity(8)
-		let trace: List[AgentTraceStep] = List[AgentTraceStep].WithCapacity(8)
-		var totalTokens: I64 = 0
-
-		if effectiveSystem.Len() > 0 {
-			let sysTokens = try LoopCountTokens(self.encoder, effectiveSystem)
-			totalTokens += sysTokens
-			if totalTokens > self.budgets.maxTotalTokens {
-				let err = AgentError.New(.BudgetExceeded, "system prompt exceeds maxTotalTokens")
-				onEvent(.Error(err))
-				return .Err(err)
-			}
-			messages.Push(llm.ChatMessage.System(effectiveSystem))
-			trace.Push(AgentTraceStep{
-				step: 0
-				kind: "system"
-				content: ClipUtf8Bytes(effectiveSystem, 512)
-				tokens: sysTokens
-			})
-		}
-
-		let userTokens = try LoopCountTokens(self.encoder, userPrompt)
-		totalTokens += userTokens
-		if totalTokens > self.budgets.maxTotalTokens {
-			let err = AgentError.New(.BudgetExceeded, "user prompt exceeds maxTotalTokens")
-			onEvent(.Error(err))
-			return .Err(err)
-		}
-		messages.Push(llm.ChatMessage.User(userPrompt))
-		trace.Push(AgentTraceStep{
-			step: 0
-			kind: "user"
-			content: ClipUtf8Bytes(userPrompt, 512)
-			tokens: userTokens
-		})
-
-		let llmTools = self.tools.ToLlmTools()
-		var toolCallsCount: I64 = 0
-		var step: I64 = 1
-
-		for step <= self.budgets.maxSteps {
-			onEvent(.StepStarted(step))
-			var req = llm.ChatRequest.New(self.opts.model, messages)
-			if llmTools.Len() > 0 {
-				req = req.WithTools(llmTools)
-			}
-			let streamedTokensBox = box 0
-			let streamedBytesBox = box 0
-			let abortedBox = box false
-			let abortErrBox = box AgentError.New(.BudgetExceeded, "")
-			let baseTokens = totalTokens
-			let maxTok = self.budgets.maxTotalTokens
-			let maxOutB = self.opts.maxOutputBytes
-			let enc = self.encoder
-
-			let streamRes = self.provider.ChatStream(req, (delta: String) => {
-				if *abortedBox || delta.Len() == 0 {
-					return
-				}
-				let nextBytes = *streamedBytesBox + delta.Len()
-				if nextBytes > maxOutB {
-					*abortedBox = true
-					*abortErrBox = AgentError.New(.BudgetExceeded, "stream output exceeded maxOutputBytes")
-					return
-				}
-				let dt = match LoopCountTokens(enc, delta) {
-					.Ok(n) => n
-					.Err(e) => {
-						*abortedBox = true
-						*abortErrBox = e
-						return
-					}
-				}
-				let nextTok = *streamedTokensBox + dt
-				if baseTokens > maxTok - nextTok {
-					*abortedBox = true
-					*abortErrBox = AgentError.New(.BudgetExceeded, "maxTotalTokens exceeded mid-stream")
-					return
-				}
-				*streamedBytesBox = nextBytes
-				*streamedTokensBox = nextTok
-				onEvent(.Token(delta))
-			})
-
-			if *abortedBox {
-				let err = *abortErrBox
-				onEvent(.Error(err))
-				return .Err(err)
-			}
-			let resp = match streamRes {
-				.Ok(r) => r
-				.Err(e) => {
-					onEvent(.Error(e))
-					return .Err(e)
-				}
-			}
-
-			let content = resp.FirstContent()
-			let calls = resp.FirstToolCalls()
-			var assistantTokens = try LoopCountTokens(self.encoder, content)
-			var ci: I64 = 0
-			for ci < calls.Len() {
-				assistantTokens += try LoopCountTokens(self.encoder, calls[ci].function.name)
-				assistantTokens += try LoopCountTokens(self.encoder, calls[ci].function.arguments)
-				ci += 1
-			}
-			totalTokens += assistantTokens
-			if totalTokens > self.budgets.maxTotalTokens {
-				let err = AgentError.New(.BudgetExceeded, "maxTotalTokens exceeded")
-				onEvent(.Error(err))
-				return .Err(err)
-			}
-
-			if calls.Len() == 0 {
-				let output = ClipUtf8Bytes(content, self.opts.maxOutputBytes)
-				trace.Push(AgentTraceStep{
-					step: step
-					kind: "final"
-					content: output
-					tokens: assistantTokens
-				})
-				onEvent(.Completed(step, toolCallsCount, totalTokens))
-				return .Ok(AgentResult{
-					output: output
-					steps: step
-					toolCalls: toolCallsCount
-					totalTokens: totalTokens
-					trace: trace
-				})
-			}
-
-			messages.Push(llm.ChatMessage.AssistantToolCalls(content, calls))
-			trace.Push(AgentTraceStep{
-				step: step
-				kind: "assistant"
-				content: ClipUtf8Bytes(content, 512)
-				tokens: assistantTokens
-			})
-
-			var i: I64 = 0
-			for i < calls.Len() {
-				let tc = calls[i]
-				toolCallsCount += 1
-				if toolCallsCount > self.budgets.maxToolCalls {
-					let err = AgentError.New(.BudgetExceeded, "maxToolCalls exceeded")
-					onEvent(.Error(err))
-					return .Err(err)
-				}
-				let toolName = tc.function.name
-				let argsJson = tc.function.arguments
-				let resolved = match self.tools.ResolveForCall(toolName) {
-					.Ok(r) => r
-					.Err(err) => {
-						onEvent(.Error(err))
-						return .Err(err)
-					}
-				}
-				let spec = resolved.entry.spec
-				try self.guard.Check(spec.name, argsJson, spec.riskLevel)
-				onEvent(.ToolCalled(spec.name, argsJson))
-				let rawOut = match InvokeResolvedTool(resolved, spec.name, argsJson) {
-					.Ok(o) => o
-					.Err(e) => {
-						onEvent(.Error(e))
-						return .Err(e)
-					}
-				}
-				try self.guard.CheckOutput(spec.name, rawOut, spec.riskLevel)
-				let clippedPair = try LoopClipToolOutputAndCount(
-					self.encoder,
-					rawOut,
-					self.opts.maxToolOutputBytes,
-					self.opts.maxToolOutputTokens,
-				)
-				let clippedOut = clippedPair.0
-				let toolTokens = clippedPair.1
-				totalTokens += toolTokens
-				if totalTokens > self.budgets.maxTotalTokens {
-					let err = AgentError.New(.BudgetExceeded, "maxTotalTokens exceeded after tool output")
-					onEvent(.Error(err))
-					return .Err(err)
-				}
-				messages.Push(llm.ChatMessage.Tool(tc.id, clippedOut))
-				trace.Push(AgentTraceStep{
-					step: step
-					kind: "tool"
-					toolName: spec.name
-					content: ClipUtf8Bytes(clippedOut, 512)
-					tokens: toolTokens
-				})
-				i += 1
-			}
-			step += 1
-		}
-
-		let err = AgentError.New(.BudgetExceeded, "maxSteps exceeded")
-		onEvent(.Error(err))
-		.Err(err)
 	}
 
 	/// Returns the current circuit breaker state.

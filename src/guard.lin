@@ -26,31 +26,54 @@ pub struct PolicyGuard {
 	limits: PolicyLimits
 	preDenyRules: List[CompiledRule]
 	postDenyRules: List[CompiledRule]
+	preNeedsToolName: Bool = false
+	preNeedsArgsJson: Bool = false
+	preNeedsRiskLevel: Bool = false
 	preNeedsArgs: Bool = false
 }
 
+@Inline
 @NoGC
 fun IsExprIdentByte(b: U8) -> Bool {
 	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'_'
 }
 
-/// Conservative whole-word check for identifier `args` in an expression string.
+/// Conservative whole-word check for identifier `ident` in an expression string.
 @NoGC
-fun ExprReferencesArgs(exprStr: String) -> Bool {
+fun ExprReferencesIdent(exprStr: String, ident: String) -> Bool {
 	let raw = exprStr.Bytes()
 	let n = raw.Len()
+	let m = ident.Len()
+	if m == 0 || m > n {
+		return false
+	}
+	let first = ident.ByteAt(0)
+	let limit = n - m
 	var i: I64 = 0
-	for i + 3 < n {
-		if raw[i] == b'a' && raw[i + 1] == b'r' && raw[i + 2] == b'g' && raw[i + 3] == b's' {
-			let prevOk = i == 0 || !IsExprIdentByte(raw[i - 1])
-			let nextOk = i + 4 == n || !IsExprIdentByte(raw[i + 4])
-			if prevOk && nextOk {
-				return true
+	for i <= limit {
+		if raw[i] == first {
+			var j: I64 = 1
+			for j < m && raw[i + j] == ident.ByteAt(j) {
+				j += 1
+			}
+			if j == m {
+				let prevOk = i == 0 || !IsExprIdentByte(raw[i - 1])
+				let nextOk = i + m == n || !IsExprIdentByte(raw[i + m])
+				if prevOk && nextOk {
+					return true
+				}
 			}
 		}
 		i += 1
 	}
 	false
+}
+
+/// Conservative whole-word check for identifier `args` in an expression string.
+@Inline
+@NoGC
+fun ExprReferencesArgs(exprStr: String) -> Bool {
+	ExprReferencesIdent(exprStr, "args")
 }
 
 fun CompileDenyRule(name: String, exprStr: String, limits: PolicyLimits, existing: I64) -> CompiledRule ! AgentError {
@@ -73,12 +96,26 @@ fun CompileDenyRule(name: String, exprStr: String, limits: PolicyLimits, existin
 	.Ok(CompiledRule{ name: name; program: program })
 }
 
-fun BuildPreEnv(toolName: String, argsJson: String, riskLevel: I64, includeParsedArgs: Bool) -> expr.Env ! AgentError {
+fun BuildPreEnv(
+	toolName: String,
+	argsJson: String,
+	riskLevel: I64,
+	needToolName: Bool,
+	needArgsJson: Bool,
+	needRiskLevel: Bool,
+	needArgs: Bool,
+) -> expr.Env ! AgentError {
 	let env: expr.Env = [:]
-	env.Set("toolName", expr.ExprValue.Str(toolName))
-	env.Set("argsJson", expr.ExprValue.Str(argsJson))
-	env.Set("riskLevel", expr.ExprValue.Int(riskLevel))
-	if includeParsedArgs {
+	if needToolName {
+		env.Set("toolName", expr.ExprValue.Str(toolName))
+	}
+	if needArgsJson {
+		env.Set("argsJson", expr.ExprValue.Str(argsJson))
+	}
+	if needRiskLevel {
+		env.Set("riskLevel", expr.ExprValue.Int(riskLevel))
+	}
+	if needArgs {
 		if !IsBlankAscii(argsJson) {
 			match json.Parse(argsJson) {
 				.Ok(jv) => {
@@ -107,29 +144,37 @@ fun BuildPostEnv(toolName: String, output: String, riskLevel: I64) -> expr.Env {
 	env
 }
 
+@Cold
+fun PolicyEvalErr(ruleName: String, phase: String, detail: String) -> AgentError {
+	AgentError.WithDetail(.ToolDenied, "policy rule '" + ruleName + "' failed during " + phase + " check", detail)
+}
+
+@Cold
+fun PolicyDeniedErr(ruleName: String, phase: String) -> AgentError {
+	AgentError.New(.ToolDenied, "tool call denied by " + phase + " policy rule '" + ruleName + "'")
+}
+
+@Cold
+fun PolicyNonBoolErr(ruleName: String) -> AgentError {
+	AgentError.New(.ToolDenied, "policy rule '" + ruleName + "' must return Bool")
+}
+
 fun EvalRuleList(rules: List[CompiledRule], env: expr.Env, phase: String) -> Unit ! AgentError {
 	var i: I64 = 0
-	for i < rules.Len() {
+	let n = rules.Len()
+	for i < n {
 		let rule = rules[i]
 		let val = match rule.program.Eval(env) {
 			.Ok(v) => v
-			.Err(e) => {
-				return .Err(AgentError.WithDetail(
-					.ToolDenied,
-					"policy rule '" + rule.name + "' failed during " + phase + " check",
-					e.ToString(),
-				))
-			}
+			.Err(e) => return .Err(PolicyEvalErr(rule.name, phase, e.ToString()))
 		}
 		match val {
 			.Bool(denied) => {
 				if denied {
-					return .Err(AgentError.New(.ToolDenied, "tool call denied by " + phase + " policy rule '" + rule.name + "'"))
+					return .Err(PolicyDeniedErr(rule.name, phase))
 				}
 			}
-			_ => {
-				return .Err(AgentError.New(.ToolDenied, "policy rule '" + rule.name + "' must return Bool"))
-			}
+			_ => return .Err(PolicyNonBoolErr(rule.name))
 		}
 		i += 1
 	}
@@ -143,6 +188,9 @@ def PolicyGuard {
 			limits: PolicyLimits{}
 			preDenyRules: []
 			postDenyRules: []
+			preNeedsToolName: false
+			preNeedsArgsJson: false
+			preNeedsRiskLevel: false
 			preNeedsArgs: false
 		}
 	}
@@ -156,6 +204,9 @@ def PolicyGuard {
 			limits: limits
 			preDenyRules: []
 			postDenyRules: []
+			preNeedsToolName: false
+			preNeedsArgsJson: false
+			preNeedsRiskLevel: false
 			preNeedsArgs: false
 		})
 	}
@@ -166,7 +217,16 @@ def PolicyGuard {
 	/// and `args` (parsed JSON value or empty object). Returning `true` denies the call.
 	pub fun AddDenyRule(var self, name: String, exprStr: String) -> Unit ! AgentError {
 		let rule = try CompileDenyRule(name, exprStr, self.limits, self.preDenyRules.Len())
-		if !self.preNeedsArgs && ExprReferencesArgs(exprStr) {
+		if !self.preNeedsToolName && ExprReferencesIdent(exprStr, "toolName") {
+			self.preNeedsToolName = true
+		}
+		if !self.preNeedsArgsJson && ExprReferencesIdent(exprStr, "argsJson") {
+			self.preNeedsArgsJson = true
+		}
+		if !self.preNeedsRiskLevel && ExprReferencesIdent(exprStr, "riskLevel") {
+			self.preNeedsRiskLevel = true
+		}
+		if !self.preNeedsArgs && ExprReferencesIdent(exprStr, "args") {
 			self.preNeedsArgs = true
 		}
 		self.preDenyRules.Push(rule)
@@ -188,7 +248,15 @@ def PolicyGuard {
 		if self.preDenyRules.Len() == 0 {
 			return .Ok(.())
 		}
-		let env = try BuildPreEnv(toolName, argsJson, riskLevel, self.preNeedsArgs)
+		let env = try BuildPreEnv(
+			toolName,
+			argsJson,
+			riskLevel,
+			self.preNeedsToolName,
+			self.preNeedsArgsJson,
+			self.preNeedsRiskLevel,
+			self.preNeedsArgs,
+		)
 		EvalRuleList(self.preDenyRules, env, "pre")
 	}
 

@@ -1,0 +1,187 @@
+//! `McpToolBridge` converting MCP `tools/list` and `tools/call` payloads into `ToolRegistry` entries.
+
+import mcp
+import std.json
+import std.strings
+
+/// Bridge converting MCP `tools/list` and `tools/call` messages into `ToolRegistry` entries.
+pub struct McpToolBridge {
+	pub client: mcp.McpClient
+	pub maxTools: I64 = 128
+}
+
+fun ExtractToolsArray(root: json.Value) -> List[json.Value] ! AgentError {
+	match root {
+		.Obj(m) => {
+			if let .Some(resVal) = m.Get("result") {
+				if let .Obj(rm) = resVal {
+					if let .Some(.Arr(arr)) = rm.Get("tools") {
+						return .Ok(arr)
+					}
+				}
+			}
+			if let .Some(.Arr(arr)) = m.Get("tools") {
+				return .Ok(arr)
+			}
+			.Err(AgentError.New(.ToolArgsInvalid, "MCP tools/list payload missing 'tools' array"))
+		}
+		_ => .Err(AgentError.New(.ToolArgsInvalid, "MCP tools/list payload must be a JSON object"))
+	}
+}
+
+fun ParseSingleMcpTool(item: json.Value) -> ToolSpec ! AgentError {
+	let tm = match item {
+		.Obj(m) => m
+		_ => return .Err(AgentError.New(.ToolArgsInvalid, "MCP tool entry must be an object"))
+	}
+	let name = match tm.Get("name") {
+		.Some(.Str(s)) => s
+		_ => return .Err(AgentError.New(.ToolArgsInvalid, "MCP tool missing string 'name'"))
+	}
+	let desc = match tm.Get("description") {
+		.Some(.Str(s)) => s
+		_ => ""
+	}
+	let schemaJson = match tm.Get("inputSchema") {
+		.Some(sv) => sv.Stringify()
+		.None => #"{"type":"object"}"#
+	}
+	.Ok(ToolSpec{
+		name: name
+		description: desc
+		schemaJson: schemaJson
+		riskLevel: 0
+	})
+}
+
+def McpToolBridge {
+	/// Creates an `McpToolBridge` wrapping a sans-IO `mcp.McpClient`.
+	pub fun New(client: mcp.McpClient) -> McpToolBridge {
+		McpToolBridge{ client: client; maxTools: 128 }
+	}
+
+	/// Builds a JSON-RPC `tools/list` request via `mcp.McpClient`.
+	pub fun ListToolsRequest(self) -> String ! AgentError {
+		match self.client.ListToolsRequest() {
+			.Ok(s) => .Ok(s)
+			.Err(e) => .Err(AgentError.WithDetail(.Provider, "MCP ListToolsRequest failed", e.ToString()))
+		}
+	}
+
+	/// Parses a JSON-RPC `tools/list` response (or `{"tools":[...]}`) into `ToolSpec` items.
+	pub fun ParseToolsList(rawResponse: String) -> List[ToolSpec] ! AgentError {
+		let root = match json.Parse(rawResponse) {
+			.Ok(v) => v
+			.Err(e) => return .Err(AgentError.WithDetail(.ToolArgsInvalid, "invalid MCP tools/list JSON", e.ToString()))
+		}
+		let arr = try ExtractToolsArray(root)
+		let specs = List[ToolSpec].WithCapacity(arr.Len())
+		var i: I64 = 0
+		for i < arr.Len() {
+			specs.Push(try ParseSingleMcpTool(arr[i]))
+			i += 1
+		}
+		.Ok(specs)
+	}
+
+	/// Builds a JSON-RPC `tools/call` request from a tool name and JSON arguments string.
+	pub fun BuildCallToolRequest(self, name: String, argsJson: String) -> String ! AgentError {
+		let effective = if IsBlankAscii(argsJson) {
+			"{}"
+		} else {
+			argsJson
+		}
+		let argsVal = match json.Parse(effective) {
+			.Ok(v) => v
+			.Err(e) => return .Err(AgentError.WithDetail(.ToolArgsInvalid, "invalid MCP tool call arguments", e.ToString()))
+		}
+		match self.client.CallToolRequest(name, argsVal) {
+			.Ok(msg) => .Ok(msg)
+			.Err(e) => .Err(AgentError.WithDetail(.Provider, "MCP CallToolRequest failed", e.ToString()))
+		}
+	}
+
+	/// Feeds a raw JSON-RPC `tools/call` response into `mcp.McpClient` and extracts text content.
+	pub fun ExtractToolResultText(self, rawResponse: String) -> String ! AgentError {
+		let outcome = match self.client.HandleMessage(rawResponse) {
+			.Ok(o) => o
+			.Err(e) => return .Err(AgentError.WithDetail(.Provider, "MCP HandleMessage failed", e.ToString()))
+		}
+		if outcome.responses.Len() == 0 {
+			return .Err(AgentError.New(.Provider, "MCP response did not match any pending request"))
+		}
+		let resp = outcome.responses[0]
+		if let .Some(err) = resp.error {
+			return .Err(AgentError.WithDetail(.Provider, "MCP tool call failed: " + err.message, err.code.ToString()))
+		}
+		let resultVal = match resp.result {
+			.Some(v) => v
+			.None => return .Ok("")
+		}
+		match resultVal {
+			.Obj(rm) => {
+				let isErr = match rm.Get("isError") {
+					.Some(.Bool(b)) => b
+					_ => false
+				}
+				let sb = StringBuilder.New()
+				if let .Some(.Arr(blocks)) = rm.Get("content") {
+					var i: I64 = 0
+					for i < blocks.Len() {
+						if let .Obj(bm) = blocks[i] {
+							if let .Some(.Str(text)) = bm.Get("text") {
+								if sb.Len() > 0 {
+									sb.Append("\n")
+								}
+								sb.Append(text)
+							}
+						}
+						i += 1
+					}
+				}
+				let text = sb.Build()
+				if isErr {
+					return .Err(AgentError.New(.Provider, "MCP tool returned error: " + text))
+				}
+				.Ok(text)
+			}
+			_ => .Ok(resultVal.Stringify())
+		}
+	}
+
+	/// Registers parsed `ToolSpec` items into `registry` using a caller-provided invoker.
+	pub fun RegisterSpecs(
+		self,
+		registry: ToolRegistry,
+		specs: List[ToolSpec],
+		invoker: (String, String) -> String ! AgentError,
+	) -> I64 ! AgentError {
+		if specs.Len() > self.maxTools {
+			return .Err(AgentError.New(.LimitExceeded, "MCP tool count exceeds bridge maxTools"))
+		}
+		var i: I64 = 0
+		for i < specs.Len() {
+			let spec = specs[i]
+			let toolName = spec.name
+			try registry.Register(spec, (argsJson: String) => invoker(toolName, argsJson))
+			i += 1
+		}
+		.Ok(specs.Len())
+	}
+
+	/// Registers tools from a raw MCP `tools/list` response and routes calls via `transport`.
+	pub fun RegisterWithTransport(
+		self,
+		registry: ToolRegistry,
+		rawToolsListResponse: String,
+		transport: (String) -> String ! AgentError,
+	) -> I64 ! AgentError {
+		let specs = try McpToolBridge.ParseToolsList(rawToolsListResponse)
+		let bridge = self
+		self.RegisterSpecs(registry, specs, (name: String, argsJson: String) => {
+			let req = try bridge.BuildCallToolRequest(name, argsJson)
+			let rawResp = try transport(req)
+			bridge.ExtractToolResultText(rawResp)
+		})
+	}
+}

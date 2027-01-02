@@ -84,11 +84,13 @@ pub struct AgentError {
 
 def AgentError {
 	/// Creates an `AgentError` with `kind` and `message`.
+	@Cold
 	pub fun New(kind: AgentErrorKind, message: String) -> AgentError {
 		AgentError{ kind: kind; message: message; detail: "" }
 	}
 
 	/// Creates an `AgentError` with an additional diagnostic `detail`.
+	@Cold
 	pub fun WithDetail(kind: AgentErrorKind, message: String, detail: String) -> AgentError {
 		AgentError{ kind: kind; message: message; detail: detail }
 	}

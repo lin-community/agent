@@ -1,21 +1,19 @@
-//! Internal `Channel[Bool]` mutex used on threaded targets (`BuildTarget.HAS_THREADS`).
+//! Internal `Mutex[T]` state lock used on threaded targets (`BuildTarget.HAS_THREADS`).
 
 @file:When(BuildTarget.HAS_THREADS)
 
-struct AgentLock {
-	sem: Channel[Bool]
+struct StateLock[T] {
+	mu: Mutex[T]
 }
 
-fun NewAgentLock() -> AgentLock {
-	let sem = Channel[Bool].New(1)
-	_ = sem.TrySend(true)
-	AgentLock{ sem: sem }
-}
+def[T] StateLock[T] {
+	@Inline
+	fun New(init: T) -> StateLock[T] {
+		StateLock[T]{ mu: Mutex[T].New(init) }
+	}
 
-fun LockAgent(lock: AgentLock) {
-	_ = <-lock.sem
-}
-
-fun UnlockAgent(lock: AgentLock) {
-	_ = lock.sem.TrySend(true)
+	@Inline
+	fun With[R](self, f: (^T) -> R) -> R {
+		self.mu.With(f)
+	}
 }

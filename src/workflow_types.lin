@@ -1,0 +1,303 @@
+//! Workflow graph types, state cloning, and serializable HITL `WorkflowCheckpoint` codec.
+
+import std.json
+
+/// Hard resource budgets for `WorkflowGraph`.
+pub struct WorkflowLimits {
+	pub maxNodes: I64 = 256
+	pub maxEdges: I64 = 1024
+	pub maxSteps: I64 = 256
+	pub maxParallelConcurrency: I64 = 32
+	pub maxExprBytes: I64 = 4096
+}
+
+/// Mutable state passed through workflow nodes and preserved across approval pauses.
+pub struct WorkflowState {
+	pub values: Map[String, String] = [:]
+	pub currentNode: String = ""
+	pub steps: I64 = 0
+	pub paused: Bool = false
+	pub pauseReason: String = ""
+	pub resumeNode: String = ""
+	pub trace: List[String] = []
+}
+
+/// Outcome returned by a single workflow node handler.
+pub enum NodeOutcome {
+	Next(WorkflowState)
+	Pause(WorkflowState, String)
+	Done(WorkflowState)
+}
+
+/// Node handler executed outside any lock (P8).
+pub alias NodeHandler = (WorkflowState) -> NodeOutcome ! AgentError
+
+/// Convenience helper for handlers that pause execution for human approval.
+pub fun PauseStateForApproval(state: WorkflowState, reason: String) -> NodeOutcome {
+	.Pause(state, reason)
+}
+
+/// Error-handling policy for parallel fan-out/fan-in branches.
+pub enum ParallelErrorPolicy {
+	FailFast
+	CollectErrors
+}
+
+/// Configuration for `WorkflowGraph.RunParallel`.
+pub struct ParallelFanOutConfig {
+	pub targets: List[String]
+	pub maxConcurrency: I64 = 4
+	pub errorPolicy: ParallelErrorPolicy = .FailFast
+}
+
+/// Outcome of a single branch inside a parallel fan-out execution.
+pub struct ParallelBranchResult {
+	pub nodeId: String
+	pub ok: Bool
+	pub state: WorkflowState
+	pub error: ?AgentError
+}
+
+/// Deterministic merged outcome of `WorkflowGraph.RunParallel`.
+pub struct ParallelFanOutResult {
+	pub merged: WorkflowState
+	pub branches: List[ParallelBranchResult]
+	pub errors: List[AgentError]
+}
+
+/// Decision passed to `WorkflowGraph.ResumeWithDecision` for HITL approval gates.
+pub enum ApprovalDecision {
+	Approve
+	ModifyAndApprove(Map[String, String])
+	Reject(String)
+}
+
+/// Serializable checkpoint capturing paused workflow state and completed node history.
+pub struct WorkflowCheckpoint {
+	pub version: I64 = 1
+	pub resumeNode: String
+	pub pausedAtNode: String
+	pub reason: String
+	pub state: WorkflowState
+	pub completedNodes: List[String]
+}
+
+fun CloneWorkflowState(src: WorkflowState) -> WorkflowState {
+	let vals: Map[String, String] = [:]
+	for k, v in src.values {
+		vals.Set(k, v)
+	}
+	let tr = List[String].WithCapacity(src.trace.Len())
+	var i: I64 = 0
+	for i < src.trace.Len() {
+		tr.Push(src.trace[i])
+		i += 1
+	}
+	WorkflowState{
+		values: vals
+		currentNode: src.currentNode
+		steps: src.steps
+		paused: src.paused
+		pauseReason: src.pauseReason
+		resumeNode: src.resumeNode
+		trace: tr
+	}
+}
+
+fun AppendEscapedJsonStr(sb: StringBuilder, s: String) {
+	sb.AppendByte(b'"')
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'"' {
+			sb.Append(#"\""#)
+		} else if b == b'\\' {
+			sb.Append(#"\\"#)
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else if b == b'\r' {
+			sb.Append("\\r")
+		} else if b == b'\t' {
+			sb.Append("\\t")
+		} else if b < 0x20u8 {
+			sb.AppendByte(b' ')
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.AppendByte(b'"')
+}
+
+fun ParseJsonStrListField(obj: Map[String, json.Value], field: String) -> List[String] ! AgentError {
+	let out: List[String] = []
+	let raw = match obj.Get(field) {
+		.Some(v) => v
+		.None => return .Ok(out)
+	}
+	let items = match raw {
+		.Arr(a) => a
+		_ => return .Err(AgentError.New(.ApprovalRequired, field + " must be array"))
+	}
+	var i: I64 = 0
+	for i < items.Len() {
+		match items[i] {
+			.Str(s) => out.Push(s)
+			_ => return .Err(AgentError.New(.ApprovalRequired, field + " entry must be string"))
+		}
+		i += 1
+	}
+	.Ok(out)
+}
+
+fun ParseJsonStrMapField(obj: Map[String, json.Value], field: String) -> Map[String, String] ! AgentError {
+	let vals: Map[String, String] = [:]
+	let raw = match obj.Get(field) {
+		.Some(v) => v
+		.None => return .Ok(vals)
+	}
+	let vm = match raw {
+		.Obj(m) => m
+		_ => return .Err(AgentError.New(.ApprovalRequired, "checkpoint " + field + " must be object"))
+	}
+	for k, item in vm {
+		match item {
+			.Str(s) => vals.Set(k, s)
+			_ => return .Err(AgentError.New(.ApprovalRequired, "checkpoint state value must be string"))
+		}
+	}
+	.Ok(vals)
+}
+
+fun GetJsonStrOr(obj: Map[String, json.Value], field: String) -> String {
+	match obj.Get(field) {
+		.Some(.Str(s)) => s
+		_ => ""
+	}
+}
+
+fun GetJsonIntOr(obj: Map[String, json.Value], field: String) -> I64 {
+	match obj.Get(field) {
+		.Some(.Int(n)) => n
+		_ => 0
+	}
+}
+
+def WorkflowCheckpoint {
+	/// Captures a serializable checkpoint from a paused `WorkflowState`.
+	pub fun FromPausedState(state: WorkflowState) -> WorkflowCheckpoint ! AgentError {
+		if !state.paused || state.resumeNode.Len() == 0 {
+			return .Err(AgentError.New(.ApprovalRequired, "cannot checkpoint a non-paused workflow state"))
+		}
+		let done = List[String].WithCapacity(state.trace.Len())
+		var i: I64 = 0
+		for i < state.trace.Len() {
+			done.Push(state.trace[i])
+			i += 1
+		}
+		.Ok(WorkflowCheckpoint{
+			version: 1
+			resumeNode: state.resumeNode
+			pausedAtNode: state.currentNode
+			reason: state.pauseReason
+			state: CloneWorkflowState(state)
+			completedNodes: done
+		})
+	}
+
+	/// Serializes this checkpoint to deterministic JSON for durable storage / external approval.
+	pub fun ToJson(self) -> String {
+		let sb = StringBuilder.WithCapacity(256)
+		sb.Append(#"{"version":"#)
+		sb.AppendI64(self.version)
+		sb.Append(#","resumeNode":"#)
+		AppendEscapedJsonStr(sb, self.resumeNode)
+		sb.Append(#","pausedAtNode":"#)
+		AppendEscapedJsonStr(sb, self.pausedAtNode)
+		sb.Append(#","reason":"#)
+		AppendEscapedJsonStr(sb, self.reason)
+		sb.Append(#","steps":"#)
+		sb.AppendI64(self.state.steps)
+		sb.Append(#","completedNodes":["#)
+		var i: I64 = 0
+		for i < self.completedNodes.Len() {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			AppendEscapedJsonStr(sb, self.completedNodes[i])
+			i += 1
+		}
+		sb.Append(#"],"trace":["#)
+		i = 0
+		for i < self.state.trace.Len() {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			AppendEscapedJsonStr(sb, self.state.trace[i])
+			i += 1
+		}
+		sb.Append(#"],"values":{"#)
+		let keys = self.state.values.Keys()
+		keys.Sort()
+		i = 0
+		for i < keys.Len() {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			let k = keys[i]
+			let v = match self.state.values.Get(k) {
+				.Some(s) => s
+				.None => ""
+			}
+			AppendEscapedJsonStr(sb, k)
+			sb.AppendByte(b':')
+			AppendEscapedJsonStr(sb, v)
+			i += 1
+		}
+		sb.Append("}}")
+		sb.Build()
+	}
+
+	/// Deserializes and validates a `WorkflowCheckpoint` from JSON.
+	pub fun FromJson(raw: String) -> WorkflowCheckpoint ! AgentError {
+		let root = match json.Parse(raw) {
+			.Ok(v) => v
+			.Err(e) => return .Err(AgentError.WithDetail(.ApprovalRequired, "invalid checkpoint JSON", e.ToString()))
+		}
+		let obj = match root {
+			.Obj(m) => m
+			_ => return .Err(AgentError.New(.ApprovalRequired, "checkpoint JSON must be an object"))
+		}
+		let ver = GetJsonIntOr(obj, "version")
+		if ver != 1 {
+			return .Err(AgentError.New(.ApprovalRequired, "unsupported checkpoint version"))
+		}
+		let resumeNode = GetJsonStrOr(obj, "resumeNode")
+		if resumeNode.Len() == 0 {
+			return .Err(AgentError.New(.ApprovalRequired, "checkpoint missing resumeNode"))
+		}
+		let pausedAtNode = GetJsonStrOr(obj, "pausedAtNode")
+		let reason = GetJsonStrOr(obj, "reason")
+		let steps = GetJsonIntOr(obj, "steps")
+		let completedNodes = try ParseJsonStrListField(obj, "completedNodes")
+		let trace = try ParseJsonStrListField(obj, "trace")
+		let vals = try ParseJsonStrMapField(obj, "values")
+		let st = WorkflowState{
+			values: vals
+			currentNode: pausedAtNode
+			steps: steps
+			paused: true
+			pauseReason: reason
+			resumeNode: resumeNode
+			trace: trace
+		}
+		.Ok(WorkflowCheckpoint{
+			version: ver
+			resumeNode: resumeNode
+			pausedAtNode: pausedAtNode
+			reason: reason
+			state: st
+			completedNodes: completedNodes
+		})
+	}
+}

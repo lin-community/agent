@@ -1,0 +1,174 @@
+//! Bounded parallel fan-out/fan-in execution for `WorkflowGraph`.
+
+fun RunSingleParallelBranch(node: WorkflowNode, initialState: WorkflowState) -> ParallelBranchResult {
+	let nodeId = node.id
+	let handler = node.handler
+	var branchState = CloneWorkflowState(initialState)
+	branchState.currentNode = nodeId
+	branchState.steps += 1
+	branchState.trace.Push(nodeId)
+	match handler(branchState) {
+		.Ok(outcome) => {
+			let outSt = match outcome {
+				.Next(s) => s
+				.Done(s) => s
+				.Pause(s, reason) => {
+					var ps = CloneWorkflowState(s)
+					ps.paused = true
+					ps.pauseReason = reason
+					ps.resumeNode = nodeId
+					ps
+				}
+			}
+			ParallelBranchResult{
+				nodeId: nodeId
+				ok: true
+				state: outSt
+				error: .None
+			}
+		}
+		.Err(e) => ParallelBranchResult{
+			nodeId: nodeId
+			ok: false
+			state: branchState
+			error: .Some(e)
+		}
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun RunParallelBatch(
+	nodes: List[WorkflowNode],
+	targetIdxs: List[I64],
+	offset: I64,
+	batch: I64,
+	initialState: WorkflowState,
+) -> List[ParallelBranchResult] {
+	let tasks = List[Task[ParallelBranchResult]].WithCapacity(batch)
+	var bi: I64 = 0
+	for bi < batch {
+		let node = nodes[targetIdxs[offset + bi]]
+		let st = initialState
+		let task = spawn { RunSingleParallelBranch(node, st) }
+		tasks.Push(task)
+		bi += 1
+	}
+	let out = List[ParallelBranchResult].WithCapacity(batch)
+	bi = 0
+	for bi < tasks.Len() {
+		out.Push(tasks[bi].Join())
+		bi += 1
+	}
+	out
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun RunParallelBatch(
+	nodes: List[WorkflowNode],
+	targetIdxs: List[I64],
+	offset: I64,
+	batch: I64,
+	initialState: WorkflowState,
+) -> List[ParallelBranchResult] {
+	let out = List[ParallelBranchResult].WithCapacity(batch)
+	var bi: I64 = 0
+	for bi < batch {
+		let node = nodes[targetIdxs[offset + bi]]
+		out.Push(RunSingleParallelBranch(node, initialState))
+		bi += 1
+	}
+	out
+}
+
+fun MergeParallelBranches(initialState: WorkflowState, branches: List[ParallelBranchResult]) -> WorkflowState {
+	var merged = CloneWorkflowState(initialState)
+	var mi: I64 = 0
+	for mi < branches.Len() {
+		let br = branches[mi]
+		if br.ok {
+			let keys = br.state.values.Keys()
+			keys.Sort()
+			var ki: I64 = 0
+			for ki < keys.Len() {
+				let k = keys[ki]
+				if let .Some(v) = br.state.values.Get(k) {
+					merged.values.Set(k, v)
+				}
+				ki += 1
+			}
+			merged.trace.Push(br.nodeId)
+			merged.steps += 1
+		}
+		mi += 1
+	}
+	merged
+}
+
+def WorkflowGraph {
+	/// Executes multiple target nodes concurrently (bounded by `maxConcurrency`) with isolated
+	/// state clones per branch, merging values & trace back in deterministic `cfg.targets` order.
+	pub fun RunParallel(
+		self,
+		cfg: ParallelFanOutConfig,
+		initialState: WorkflowState,
+	) -> ParallelFanOutResult ! AgentError {
+		try self.Validate()
+		if cfg.targets.Len() == 0 {
+			return .Err(AgentError.New(.LimitExceeded, "parallel fan-out requires at least one target node"))
+		}
+		let maxC = if cfg.maxConcurrency <= 0 {
+			1
+		} else if cfg.maxConcurrency > self.limits.maxParallelConcurrency {
+			self.limits.maxParallelConcurrency
+		} else {
+			cfg.maxConcurrency
+		}
+		let targetIdxs = List[I64].WithCapacity(cfg.targets.Len())
+		var ti: I64 = 0
+		for ti < cfg.targets.Len() {
+			let idx = match self.idToIdx.Get(cfg.targets[ti]) {
+				.Some(i) => i as I64
+				.None => return .Err(AgentError.New(.ToolNotFound, "unknown parallel target node: " + cfg.targets[ti]))
+			}
+			targetIdxs.Push(idx)
+			ti += 1
+		}
+
+		let branches = List[ParallelBranchResult].WithCapacity(targetIdxs.Len())
+		let errs: List[AgentError] = []
+		var failFastErr: ?AgentError = .None
+		let total = targetIdxs.Len()
+		var offset: I64 = 0
+
+		for offset < total {
+			let remaining = total - offset
+			let batch = if remaining < maxC { remaining } else { maxC }
+			// Always join every spawned task before checking FailFast so no task outlives the call.
+			let batchResults = RunParallelBatch(self.nodes, targetIdxs, offset, batch, initialState)
+			var bi: I64 = 0
+			for bi < batchResults.Len() {
+				let res = batchResults[bi]
+				branches.Push(res)
+				if !res.ok {
+					if let .Some(e) = res.error {
+						errs.Push(e)
+						if failFastErr == .None {
+							failFastErr = .Some(e)
+						}
+					}
+				}
+				bi += 1
+			}
+			if let .Some(ffErr) = failFastErr {
+				match cfg.errorPolicy {
+					.FailFast => return .Err(ffErr)
+					.CollectErrors => {}
+				}
+			}
+			offset += batch
+		}
+
+		let merged = MergeParallelBranches(initialState, branches)
+		.Ok(ParallelFanOutResult{ merged: merged; branches: branches; errors: errs })
+	}
+}

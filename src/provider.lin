@@ -1,5 +1,5 @@
 //! Model provider abstraction: `ModelProvider`, `LlmProvider` (OpenAI / Anthropic / Gemini),
-//! streaming event contract, and offline `MockProvider`.
+//! streaming event contract, and synthetic response helpers.
 
 import llm
 
@@ -56,6 +56,7 @@ def LlmProviderKind: Eq, ToString {
 }
 
 /// Maps an `llm.LlmError` to a structured `AgentError` preserving retryability metadata.
+@Cold
 pub fun MapLlmError(e: llm.LlmError) -> AgentError {
 	let detail = if e.IsRetryable() {
 		"retryable"
@@ -93,13 +94,11 @@ def ModelProvider {
 
 	/// Returns `true` when this provider supplies a native streaming handler.
 	pub fun HasStream(self) -> Bool {
-		match self.streamFn {
-			.Some(_) => true
-			.None => false
-		}
+		self.streamFn.IsSome()
 	}
 
 	/// Executes one chat completion request.
+	@Inline
 	pub fun Chat(self, req: llm.ChatRequest) -> llm.ChatResponse ! AgentError {
 		let fn = self.chatFn
 		fn(req)
@@ -211,257 +210,10 @@ def LlmProvider {
 		match self.kind {
 			.OpenAI => .Ok(self.client.BuildChatHttpRequest(effective))
 			.Anthropic => .Ok(self.client.BuildAnthropicHttpRequest(effective))
-			.Gemini => {
-				match self.client.BuildGeminiHttpRequest(effective) {
-					.Ok(spec) => .Ok(spec)
-					.Err(e) => .Err(MapLlmError(e))
-				}
+			.Gemini => match self.client.BuildGeminiHttpRequest(effective) {
+				.Ok(spec) => .Ok(spec)
+				.Err(e) => .Err(MapLlmError(e))
 			}
 		}
-	}
-}
-
-struct MockTurn {
-	isError: Bool
-	response: llm.ChatResponse
-	error: AgentError
-	streamChunks: List[String]
-	hasMidStreamError: Bool
-}
-
-struct MockProviderState {
-	queue: List[MockTurn]
-	cursor: I64
-	repeat: Bool
-	hasFallback: Bool
-	fallback: MockTurn
-	recorded: List[llm.ChatRequest]
-	callCount: I64
-}
-
-/// Deterministic, concurrency-safe scripted provider for offline CI and tests.
-///
-/// Shares mutable queue state behind a `Channel[Bool]` mutex so concurrent
-/// coroutines can safely call `Chat` / `ChatStream` and inspect recorded requests.
-pub struct MockProvider {
-	state: ^MockProviderState
-	lock: AgentLock
-}
-
-fun EmptyMockTurn() -> MockTurn {
-	MockTurn{
-		isError: false
-		response: BuildTextResponse("mock", "")
-		error: AgentError.New(.Provider, "")
-		streamChunks: []
-		hasMidStreamError: false
-	}
-}
-
-def MockProvider {
-	/// Creates an empty `MockProvider`.
-	pub fun New() -> MockProvider {
-		let st = box MockProviderState{
-			queue: []
-			cursor: 0
-			repeat: false
-			hasFallback: false
-			fallback: EmptyMockTurn()
-			recorded: []
-			callCount: 0
-		}
-		MockProvider{ state: st; lock: NewAgentLock() }
-	}
-
-	/// Enqueues a scripted `llm.ChatResponse`.
-	pub fun PushResponse(self, resp: llm.ChatResponse) {
-		LockAgent(self.lock)
-		(*self.state).queue.Push(MockTurn{
-			isError: false
-			response: resp
-			error: AgentError.New(.Provider, "")
-			streamChunks: []
-			hasMidStreamError: false
-		})
-		UnlockAgent(self.lock)
-	}
-
-	/// Enqueues a scripted assistant text reply.
-	pub fun PushText(self, content: String) {
-		self.PushResponse(BuildTextResponse("mock", content))
-	}
-
-	/// Enqueues a scripted streaming turn emitting `chunks` one-by-one to `onDelta`.
-	pub fun PushStreamChunks(self, chunks: List[String]) {
-		let sb = StringBuilder.New()
-		var i: I64 = 0
-		for i < chunks.Len() {
-			sb.Append(chunks[i])
-			i += 1
-		}
-		let resp = BuildTextResponse("mock", sb.Build())
-		LockAgent(self.lock)
-		(*self.state).queue.Push(MockTurn{
-			isError: false
-			response: resp
-			error: AgentError.New(.Provider, "")
-			streamChunks: chunks
-			hasMidStreamError: false
-		})
-		UnlockAgent(self.lock)
-	}
-
-	/// Enqueues a scripted streaming turn that emits `chunks` and then fails mid-stream with `err`.
-	pub fun PushStreamChunksWithError(self, chunks: List[String], err: AgentError) {
-		LockAgent(self.lock)
-		(*self.state).queue.Push(MockTurn{
-			isError: false
-			response: BuildTextResponse("mock", "")
-			error: err
-			streamChunks: chunks
-			hasMidStreamError: true
-		})
-		UnlockAgent(self.lock)
-	}
-
-	/// Enqueues a scripted assistant tool-call turn.
-	pub fun PushToolCalls(self, content: String, toolCalls: List[llm.ToolCall]) {
-		self.PushResponse(BuildToolCallsResponse("mock", content, toolCalls))
-	}
-
-	/// Enqueues a scripted provider error.
-	pub fun PushError(self, err: AgentError) {
-		LockAgent(self.lock)
-		(*self.state).queue.Push(MockTurn{
-			isError: true
-			response: BuildTextResponse("mock", "")
-			error: err
-			streamChunks: []
-			hasMidStreamError: false
-		})
-		UnlockAgent(self.lock)
-	}
-
-	/// Configures a fallback text response returned when the queue is exhausted.
-	pub fun SetFallbackText(self, content: String) {
-		LockAgent(self.lock)
-		(*self.state).hasFallback = true
-		(*self.state).fallback = MockTurn{
-			isError: false
-			response: BuildTextResponse("mock", content)
-			error: AgentError.New(.Provider, "")
-			streamChunks: []
-			hasMidStreamError: false
-		}
-		UnlockAgent(self.lock)
-	}
-
-	/// When enabled, cycles through queued turns indefinitely instead of exhausting.
-	pub fun SetRepeat(self, enabled: Bool) {
-		LockAgent(self.lock)
-		(*self.state).repeat = enabled
-		UnlockAgent(self.lock)
-	}
-
-	fun NextTurn(self, req: llm.ChatRequest) -> MockTurn ! AgentError {
-		LockAgent(self.lock)
-		let st = self.state
-		(*st).recorded.Push(req)
-		(*st).callCount += 1
-		let qLen = (*st).queue.Len()
-		var hasTurn = false
-		var turn = EmptyMockTurn()
-		if (*st).cursor < qLen {
-			turn = (*st).queue[(*st).cursor]
-			(*st).cursor += 1
-			hasTurn = true
-		} else if (*st).repeat && qLen > 0 {
-			let idx = (*st).cursor % qLen
-			turn = (*st).queue[idx]
-			(*st).cursor += 1
-			hasTurn = true
-		} else if (*st).hasFallback {
-			turn = (*st).fallback
-			hasTurn = true
-		}
-		UnlockAgent(self.lock)
-		if !hasTurn {
-			return .Err(AgentError.New(.Provider, "mock provider queue exhausted"))
-		}
-		.Ok(turn)
-	}
-
-	/// Returns the next scripted turn and records `req`.
-	pub fun Chat(self, req: llm.ChatRequest) -> llm.ChatResponse ! AgentError {
-		let turn = try self.NextTurn(req)
-		if turn.isError || turn.hasMidStreamError {
-			return .Err(turn.error)
-		}
-		.Ok(turn.response)
-	}
-
-	/// Executes the next scripted turn in streaming mode, invoking `onDelta` per chunk.
-	pub fun ChatStream(self, req: llm.ChatRequest, onDelta: (String) -> Unit) -> llm.ChatResponse ! AgentError {
-		let turn = try self.NextTurn(req)
-		if turn.isError {
-			return .Err(turn.error)
-		}
-		if turn.streamChunks.Len() > 0 {
-			var i: I64 = 0
-			for i < turn.streamChunks.Len() {
-				onDelta(turn.streamChunks[i])
-				i += 1
-			}
-		} else {
-			let txt = turn.response.FirstContent()
-			if txt.Len() > 0 {
-				onDelta(txt)
-			}
-		}
-		if turn.hasMidStreamError {
-			return .Err(turn.error)
-		}
-		.Ok(turn.response)
-	}
-
-	/// Exposes this `MockProvider` as a streaming-capable `ModelProvider`.
-	pub fun AsProvider(self) -> ModelProvider {
-		let captured = self
-		ModelProvider.FromStreamFn(
-			"mock",
-			(req: llm.ChatRequest) => captured.Chat(req),
-			(req: llm.ChatRequest, onDelta: (String) -> Unit) => captured.ChatStream(req, onDelta),
-		)
-	}
-
-	/// Returns total number of calls received.
-	pub fun CallCount(self) -> I64 {
-		LockAgent(self.lock)
-		let n = (*self.state).callCount
-		UnlockAgent(self.lock)
-		n
-	}
-
-	/// Returns a snapshot copy of all recorded requests.
-	pub fun RecordedRequests(self) -> List[llm.ChatRequest] {
-		LockAgent(self.lock)
-		let src = (*self.state).recorded
-		let out = List[llm.ChatRequest].WithCapacity(src.Len())
-		var i: I64 = 0
-		for i < src.Len() {
-			out.Push(src[i])
-			i += 1
-		}
-		UnlockAgent(self.lock)
-		out
-	}
-
-	/// Clears the recorded requests and resets the queue cursor to 0.
-	pub fun Reset(self) {
-		LockAgent(self.lock)
-		(*self.state).cursor = 0
-		(*self.state).recorded.Clear()
-		(*self.state).callCount = 0
-		UnlockAgent(self.lock)
 	}
 }

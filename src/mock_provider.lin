@@ -1,0 +1,242 @@
+//! Deterministic, concurrency-safe scripted `MockProvider` for offline CI and tests.
+
+import llm
+
+struct MockTurn {
+	isError: Bool
+	response: llm.ChatResponse
+	error: AgentError
+	streamChunks: List[String]
+	hasMidStreamError: Bool
+}
+
+struct MockProviderState {
+	queue: List[MockTurn]
+	cursor: I64
+	repeat: Bool
+	hasFallback: Bool
+	fallback: MockTurn
+	recorded: List[llm.ChatRequest]
+	callCount: I64
+}
+
+/// Deterministic, concurrency-safe scripted provider for offline CI and tests.
+///
+/// Shares mutable queue state behind a native `Mutex` so concurrent
+/// coroutines can safely call `Chat` / `ChatStream` and inspect recorded requests.
+pub struct MockProvider {
+	lock: StateLock[MockProviderState]
+}
+
+fun EmptyMockTurn() -> MockTurn {
+	MockTurn{
+		isError: false
+		response: BuildTextResponse("mock", "")
+		error: AgentError.New(.Provider, "")
+		streamChunks: []
+		hasMidStreamError: false
+	}
+}
+
+def MockProvider {
+	/// Creates an empty `MockProvider`.
+	pub fun New() -> MockProvider {
+		MockProvider{
+			lock: StateLock[MockProviderState].New(MockProviderState{
+				queue: []
+				cursor: 0
+				repeat: false
+				hasFallback: false
+				fallback: EmptyMockTurn()
+				recorded: []
+				callCount: 0
+			})
+		}
+	}
+
+	/// Enqueues a scripted `llm.ChatResponse`.
+	pub fun PushResponse(self, resp: llm.ChatResponse) {
+		self.lock.With((st: ^MockProviderState) => {
+			(*st).queue.Push(MockTurn{
+				isError: false
+				response: resp
+				error: AgentError.New(.Provider, "")
+				streamChunks: []
+				hasMidStreamError: false
+			})
+		})
+	}
+
+	/// Enqueues a scripted assistant text reply.
+	pub fun PushText(self, content: String) {
+		self.PushResponse(BuildTextResponse("mock", content))
+	}
+
+	/// Enqueues a scripted streaming turn emitting `chunks` one-by-one to `onDelta`.
+	pub fun PushStreamChunks(self, chunks: List[String]) {
+		let sb = StringBuilder.New()
+		var i: I64 = 0
+		for i < chunks.Len() {
+			sb.Append(chunks[i])
+			i += 1
+		}
+		let resp = BuildTextResponse("mock", sb.Build())
+		self.lock.With((st: ^MockProviderState) => {
+			(*st).queue.Push(MockTurn{
+				isError: false
+				response: resp
+				error: AgentError.New(.Provider, "")
+				streamChunks: chunks
+				hasMidStreamError: false
+			})
+		})
+	}
+
+	/// Enqueues a scripted streaming turn that emits `chunks` and then fails mid-stream with `err`.
+	pub fun PushStreamChunksWithError(self, chunks: List[String], err: AgentError) {
+		self.lock.With((st: ^MockProviderState) => {
+			(*st).queue.Push(MockTurn{
+				isError: false
+				response: BuildTextResponse("mock", "")
+				error: err
+				streamChunks: chunks
+				hasMidStreamError: true
+			})
+		})
+	}
+
+	/// Enqueues a scripted assistant tool-call turn.
+	pub fun PushToolCalls(self, content: String, toolCalls: List[llm.ToolCall]) {
+		self.PushResponse(BuildToolCallsResponse("mock", content, toolCalls))
+	}
+
+	/// Enqueues a scripted provider error.
+	pub fun PushError(self, err: AgentError) {
+		self.lock.With((st: ^MockProviderState) => {
+			(*st).queue.Push(MockTurn{
+				isError: true
+				response: BuildTextResponse("mock", "")
+				error: err
+				streamChunks: []
+				hasMidStreamError: false
+			})
+		})
+	}
+
+	/// Configures a fallback text response returned when the queue is exhausted.
+	pub fun SetFallbackText(self, content: String) {
+		let resp = BuildTextResponse("mock", content)
+		self.lock.With((st: ^MockProviderState) => {
+			(*st).hasFallback = true
+			(*st).fallback = MockTurn{
+				isError: false
+				response: resp
+				error: AgentError.New(.Provider, "")
+				streamChunks: []
+				hasMidStreamError: false
+			}
+		})
+	}
+
+	/// When enabled, cycles through queued turns indefinitely instead of exhausting.
+	pub fun SetRepeat(self, enabled: Bool) {
+		self.lock.With((st: ^MockProviderState) => {
+			(*st).repeat = enabled
+		})
+	}
+
+	fun NextTurn(self, req: llm.ChatRequest) -> MockTurn ! AgentError {
+		let maybeTurn = self.lock.With((st: ^MockProviderState) => {
+			(*st).recorded.Push(req)
+			(*st).callCount += 1
+			let qLen = (*st).queue.Len()
+			var res: ?MockTurn = .None
+			if (*st).cursor < qLen {
+				res = .Some((*st).queue[(*st).cursor])
+				(*st).cursor += 1
+			} else if (*st).repeat && qLen > 0 {
+				let idx = (*st).cursor % qLen
+				(*st).cursor += 1
+				res = .Some((*st).queue[idx])
+			} else if (*st).hasFallback {
+				res = .Some((*st).fallback)
+			}
+			res
+		})
+		match maybeTurn {
+			.Some(t) => .Ok(t)
+			.None => .Err(AgentError.New(.Provider, "mock provider queue exhausted"))
+		}
+	}
+
+	/// Returns the next scripted turn and records `req`.
+	pub fun Chat(self, req: llm.ChatRequest) -> llm.ChatResponse ! AgentError {
+		let turn = try self.NextTurn(req)
+		if turn.isError || turn.hasMidStreamError {
+			return .Err(turn.error)
+		}
+		.Ok(turn.response)
+	}
+
+	/// Executes the next scripted turn in streaming mode, invoking `onDelta` per chunk.
+	pub fun ChatStream(self, req: llm.ChatRequest, onDelta: (String) -> Unit) -> llm.ChatResponse ! AgentError {
+		let turn = try self.NextTurn(req)
+		if turn.isError {
+			return .Err(turn.error)
+		}
+		if turn.streamChunks.Len() > 0 {
+			var i: I64 = 0
+			for i < turn.streamChunks.Len() {
+				onDelta(turn.streamChunks[i])
+				i += 1
+			}
+		} else {
+			let txt = turn.response.FirstContent()
+			if txt.Len() > 0 {
+				onDelta(txt)
+			}
+		}
+		if turn.hasMidStreamError {
+			return .Err(turn.error)
+		}
+		.Ok(turn.response)
+	}
+
+	/// Exposes this `MockProvider` as a streaming-capable `ModelProvider`.
+	pub fun AsProvider(self) -> ModelProvider {
+		let captured = self
+		ModelProvider.FromStreamFn(
+			"mock",
+			(req: llm.ChatRequest) => captured.Chat(req),
+			(req: llm.ChatRequest, onDelta: (String) -> Unit) => captured.ChatStream(req, onDelta),
+		)
+	}
+
+	/// Returns total number of calls received.
+	pub fun CallCount(self) -> I64 {
+		self.lock.With((st: ^MockProviderState) => (*st).callCount)
+	}
+
+	/// Returns a snapshot copy of all recorded requests.
+	pub fun RecordedRequests(self) -> List[llm.ChatRequest] {
+		self.lock.With((st: ^MockProviderState) => {
+			let src = (*st).recorded
+			let out = List[llm.ChatRequest].WithCapacity(src.Len())
+			var i: I64 = 0
+			for i < src.Len() {
+				out.Push(src[i])
+				i += 1
+			}
+			out
+		})
+	}
+
+	/// Clears the recorded requests and resets the queue cursor to 0.
+	pub fun Reset(self) {
+		self.lock.With((st: ^MockProviderState) => {
+			(*st).cursor = 0
+			(*st).recorded.Clear()
+			(*st).callCount = 0
+		})
+	}
+}

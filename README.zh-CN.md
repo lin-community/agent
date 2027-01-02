@@ -27,7 +27,7 @@
 
 ```toml
 [dependencies]
-"lin-community/agent" = "0.1.4"
+"lin-community/agent" = "0.1.6"
 ```
 
 ## 快速上手
@@ -92,14 +92,14 @@ try g.AddNode("publish", (st: agent.WorkflowState) => .Done(st))
 
 ## 性能基准测试
 
-在 `aarch64-macos`（`Lin 0.22.0-rc.1`，`lin bench . --samples 5 --time 200ms`，100% 安全纯 Lin / 零 `unsafe`）下实测：
+在 `aarch64-macos`（**Lin `0.22.0`**，`lin bench --opt speed --time 100ms --samples 3 .`，100% 安全纯 Lin / 零 `unsafe`，原生 `Mutex` 并发锁与 Copy-on-Write 工具快照）下实测：
 
-| 基准项 | `0.1.3` 基线 | `0.1.4` 优化后 | 加速比 | 分配字节/次 | allocs/op |
+| 基准项 | `0.1.5` 基线 | `0.1.6` 优化后 | 变化 | B/op（`0.1.5` -> `0.1.6`） | allocs/op（`0.1.5` -> `0.1.6`） |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchToolValidateAndCall` | `2.8 us` (`1.4 KB / 10a`) | `2.4 us` | `1.17x` | `871 B` | `8` |
-| `BenchPolicyGuardEval` | `5.5 us` (`3.5 KB / 22a`) | `1.9 us` | `2.89x` | `770 B` | `4` |
-| `BenchRagRecallTop5` | `15.9 us` (`2.5 KB / 30a`) | `14.3 us` | `1.11x` | `2.3 KB` | `27` |
-| `BenchAgentLoop5StepsMock` | `79.0 us` (`27.1 KB / 185a`) | `46.4 us` | `1.70x` | `14.6 KB` | `122` |
+| `BenchToolValidateAndCall` | `2.4 us` | **`2.3 us`** | **-1.8%** | `863 B` -> **`866 B`** | **`8`** |
+| `BenchPolicyGuardEval` | `2.1 us` | **`2.0 us`** | **-2.7%** | `772 B` -> **`770 B`** | **`4`** |
+| `BenchRagRecallTop5` | `15.5 us` | **`14.5 us`** | **-6.7%** | **`2.2 KB`** | **`26`** |
+| `BenchAgentLoop5StepsMock` | `47.8 us` | **`42.7 us`** | **-10.7%** | `14.6 KB` -> **`12.3 KB`** | `121` -> **`98`** |
 
 ## 已知限制（Known Limitations）
 
@@ -112,10 +112,11 @@ try g.AddNode("publish", (st: agent.WorkflowState) => .Done(st))
 ```bash
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
 lin test --no-cache --race -v .
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 ## 许可证
