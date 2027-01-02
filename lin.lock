@@ -14,18 +14,18 @@ registry = "https://linlang-dev.github.io/packages"
 name = "bytes"
 git = "https://github.com/lin-community/bytes.git"
 requested = "version:^0.3.6"
-rev = "b0865a991579fa8ea768bd3d45bde9497ca2f3fa"
+rev = "bf436ccde73006ebed00090c78f492d3356d4c3d"
 pkg = "lin-community/bytes"
-version = "0.3.8"
+version = "0.3.9"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "expr"
 git = "https://github.com/lin-community/expr.git"
 requested = "version:>=0.1.0"
-rev = "52f7c4ad7250c96ca823fd09bae169d2630d48fe"
+rev = "ef57f095f1bcbb703b8715b221a5245142eb6649"
 pkg = "lin-community/expr"
-version = "0.1.4"
+version = "0.1.5"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -41,9 +41,9 @@ registry = "https://linlang-dev.github.io/packages"
 name = "json_schema"
 git = "https://github.com/lin-community/json-schema.git"
 requested = "version:>=0.1.0"
-rev = "acf48048d5eba66c7f5f87b192c15be313bb554b"
+rev = "1925a8140f16a9ef938183110420f672a930173b"
 pkg = "lin-community/json-schema"
-version = "0.1.5"
+version = "0.1.6"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["regex"]
 
@@ -51,18 +51,18 @@ deps = ["regex"]
 name = "kv"
 git = "https://github.com/lin-community/kv.git"
 requested = "version:>=0.1.0"
-rev = "675fc5ee2d7ef331411d9df6ba22fad996706e08"
+rev = "a6ed0281ac7d0eb59d7f3627763ad7e702670704"
 pkg = "lin-community/kv"
-version = "0.2.5"
+version = "0.2.7"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "llm"
 git = "https://github.com/lin-community/llm.git"
 requested = "version:>=0.1.4"
-rev = "0a1d8daf2599a8bb9fb77bb08df397b9cddb3f62"
+rev = "6c973920a4ab2bc5135f696f078d75f542541e2c"
 pkg = "lin-community/llm"
-version = "0.1.6"
+version = "0.1.7"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["tls"]
 
@@ -70,9 +70,9 @@ deps = ["tls"]
 name = "mcp"
 git = "https://github.com/lin-community/mcp.git"
 requested = "version:>=0.1.0"
-rev = "3dc6a98b63ac1f11b34275c601697eb4c3f6a3e2"
+rev = "a45a59e033bd2ec0250aa983be0132b172057fa6"
 pkg = "lin-community/mcp"
-version = "0.1.6"
+version = "0.1.7"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["json_schema", "smart_http"]
 
@@ -80,36 +80,36 @@ deps = ["json_schema", "smart_http"]
 name = "pqc"
 git = "https://github.com/lin-community/pqc.git"
 requested = "version:>=0.2.0"
-rev = "7ad1b2a838d594cedea23315a9287a87c4056cef"
+rev = "0110637cbefb8baa5005529a9624f7feb5946512"
 pkg = "lin-community/pqc"
-version = "0.2.4"
+version = "0.2.5"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "regex"
 git = "https://github.com/lin-community/regex.git"
 requested = "version:>=0.1.1"
-rev = "0289c946110c53eb04c289836ccd13e0c29988fb"
+rev = "e2f3b45e48b2451ecabfa35971e969f2392bbc77"
 pkg = "lin-community/regex"
-version = "0.1.6"
+version = "0.1.7"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "resilience"
 git = "https://github.com/lin-community/resilience.git"
 requested = "version:>=0.1.0"
-rev = "88aa585751f9c4ecad18e2897762846e71236a32"
+rev = "21638c7ef6d4c2024adb569382e577477ff81776"
 pkg = "lin-community/resilience"
-version = "0.1.5"
+version = "0.1.6"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "smart_http"
 git = "https://github.com/lin-community/smart-http.git"
 requested = "version:^0.2.0"
-rev = "96c91969b31eeda6efb90fd9ec5491d0ca57e595"
+rev = "716640114711da27dd5c6a24212b6b07be494aaf"
 pkg = "lin-community/smart-http"
-version = "0.2.2"
+version = "0.2.3"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes", "smart_socket"]
 
@@ -117,18 +117,18 @@ deps = ["bytes", "smart_socket"]
 name = "smart_socket"
 git = "https://github.com/lin-community/smart-socket.git"
 requested = "version:>=0.2.6"
-rev = "a17cdfdb84d2a254bf62c1497fcb84268388d360"
+rev = "b07cb5adc70e85a88730c32eeef9bf3fc8f060b3"
 pkg = "lin-community/smart-socket"
-version = "0.2.7"
+version = "0.2.8"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "tiktoken"
 git = "https://github.com/lin-community/tiktoken.git"
 requested = "version:>=0.1.0"
-rev = "d4850414c2ada47e91ac1bc02cfa44fd81a5f813"
+rev = "46de95c17a41343afaf2c957f5b66bea69b1858b"
 pkg = "lin-community/tiktoken"
-version = "0.1.4"
+version = "0.1.5"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -145,9 +145,9 @@ deps = ["asn1", "gm"]
 name = "tls"
 git = "https://github.com/lin-community/tls.git"
 requested = "version:>=0.5.0"
-rev = "d95d4c82ecd72e8fb2165f38a26d5dcf4c760b31"
+rev = "6c90be2a6df6f8ea8a85ed13ee0b8308b1f0128b"
 pkg = "lin-community/tls"
-version = "0.5.2"
+version = "0.5.3"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["pqc"]
 
@@ -155,7 +155,7 @@ deps = ["pqc"]
 name = "vec_index"
 git = "https://github.com/lin-community/vec-index.git"
 requested = "version:>=0.1.0"
-rev = "13869e4b6404ef97500e30ead05ae9ce7b75a016"
+rev = "fef293e146bb20ca46ca68292e3c1e394e573637"
 pkg = "lin-community/vec-index"
-version = "0.3.0"
+version = "0.3.1"
 registry = "https://linlang-dev.github.io/packages"
