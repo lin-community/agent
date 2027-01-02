@@ -1,0 +1,498 @@
+<!doctype html>
+<html lang="zh-CN" data-base="../" data-default-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>agent 0.1.6 · Lin Programming Language 纯 Lin AI Agent 与工作流图编排引擎</title>
+  <meta name="description" content="agent 0.1.6（Lin Programming Language / Lin Lang）：100% 纯 Lin AI Agent 编排引擎，支持多轮 ReAct 工具调用、JSON Schema 校验、MCP 桥接、expr 默认拒绝安全护栏、tiktoken 硬预算、vec-index/kv RAG 记忆与条件/并行/人工审批无环工作流图。">
+  <link rel="canonical" href="https://lin-community.github.io/agent/zh/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/agent/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/agent/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/agent/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="agent · Lin Programming Language">
+  <meta property="og:title" content="agent 0.1.6 · Lin Lang 纯 Lin AI Agent 与工作流图编排引擎">
+  <meta property="og:description" content="多轮 ReAct 工具调用、JSON Schema 校验、MCP 桥接、expr 默认拒绝安全护栏、tiktoken 预算、RAG 记忆与 HITL 无环工作流图（100% 安全纯 Lin，零 unsafe）。">
+  <meta property="og:url" content="https://lin-community.github.io/agent/zh/">
+  <meta property="og:image" content="https://lin-community.github.io/agent/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="agent 0.1.6 · Lin Programming Language 纯 Lin AI Agent 引擎">
+  <meta name="twitter:description" content="5 步 ReAct 循环 42.7 us、PolicyGuard 2.0 us、工具校验调用 2.3 us、RAG Top-5 召回 14.5 us（100% 纯 Lin，零 unsafe）。">
+  <meta name="twitter:image" content="https://lin-community.github.io/agent/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "agent",
+    "alternateName": "Lin Programming Language AI Agent 引擎",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Linux, macOS, Windows, WebAssembly",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.1.6",
+    "codeRepository": "https://github.com/lin-community/agent",
+    "url": "https://lin-community.github.io/agent/zh/",
+    "description": "纯 Lin AI Agent 编排引擎：支持多轮 ReAct 工具调用、JSON Schema 校验、MCP 桥接、expr 安全护栏、tiktoken 预算、vec-index/kv RAG 记忆与无环工作流图。"
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../assets/agent.svg">
+  <link rel="preload" href="../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const q = new URLSearchParams(location.search).get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (q === "light" || q === "dark") theme = q;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../index.css">
+</head>
+<body>
+  <a class="skip" href="#configurator">跳至正文</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="../assets/agent.svg" width="30" height="30" alt="">
+        <span class="brand-word">agent</span>
+        <span class="brand-ver">v0.1.6</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="主导航">
+        <a href="#configurator">交互配置器</a>
+        <a href="#features">核心能力</a>
+        <a href="#guarantees">安全保证</a>
+        <a href="#benchmarks">性能基准</a>
+        <a href="../vs/langgraph-pydantic-ai-crewai/">竞品对比</a>
+        <a href="../guides/tool-use-state-machine/">实战指南</a>
+        <a href="../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="../" aria-label="Switch to English">EN</a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="切换明暗主题">
+          <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></svg>
+          <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/lin-community/agent" target="_blank" rel="noopener noreferrer" aria-label="GitHub 仓库">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="展开菜单" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+          <svg class="icon icon-close" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M5 19 19 5"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="container hero-grid">
+        <div>
+          <div class="badge-row">
+            <span class="pill pill-accent"><span class="pulse-dot" aria-hidden="true"></span>v0.1.6 &middot; 100% 纯 Lin &middot; 零 unsafe</span>
+            <span class="pill">Lin &ge; 0.22.0 &middot; Apache-2.0</span>
+          </div>
+          <h1 id="heroTitle">纯 Lin AI Agent 与有向无环工作流编排引擎。</h1>
+          <p class="hero-lead">
+            基于 Lin Programming Language 生态构建，整合多轮 ReAct 工具调用、JSON Schema 参数校验、MCP 桥接、<code>expr</code> 默认拒绝安全护栏、<code>tiktoken</code> 硬预算控制、<code>vec-index</code>/<code>kv</code> RAG 记忆以及支持条件分支、并行扇出与人工审批的无环工作流图。
+          </p>
+          <div class="hero-actions">
+            <a class="btn primary" href="#configurator">在线生成 Agent 循环</a>
+            <a class="btn secondary" href="../guides/tool-use-state-machine/">工具状态机指南</a>
+            <button class="cmd-chip" type="button" data-copy="lin add lin-community/agent" aria-label="复制安装命令">
+              <span>$ lin add lin-community/agent</span>
+              <span class="copied-tag" data-copy-label>复制</span>
+            </button>
+          </div>
+          <div class="kpi-strip" aria-label="v0.1.6 实测基准指标">
+            <div class="kpi-card">
+              <div class="kpi-val">42.7 us</div>
+              <div class="kpi-lbl">5 步 ReAct 循环 (-10.7%)</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">2.0 us</div>
+              <div class="kpi-lbl">PolicyGuard 策略求值 (4 allocs)</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">2.3 us</div>
+              <div class="kpi-lbl">工具 Schema 校验与调用</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">14.5 us</div>
+              <div class="kpi-lbl">RAG Top-5 余弦召回</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="code-win">
+          <div class="code-head">
+            <div class="code-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+            <span>quickstart.lin &middot; agent 0.1.6</span>
+            <button class="code-copy" type="button" data-copy-target="heroCode" data-copy-label>复制</button>
+          </div>
+          <pre class="code-pre"><code id="heroCode">import agent
+import llm
+
+let tools = agent.ToolRegistry.New()
+_ = try tools.Register(agent.ToolSpec{
+	name: "lookup_weather"
+	description: "查询城市天气"
+	schemaJson: "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}"
+	riskLevel: 1
+}, (argsJson: String) => .Ok("Sunny 24C"))
+
+var guard = agent.PolicyGuard.New()
+try guard.AddDenyRule("no_high_risk", "riskLevel &gt;= 3")
+
+let mock = agent.MockProvider.New()
+mock.PushToolCalls("thinking", [llm.ToolCall.Function("c1", "lookup_weather", "{\"city\":\"Shanghai\"}")])
+mock.PushText("It is Sunny 24C in Shanghai.")
+
+let loop = agent.AgentLoop.New(mock.AsProvider(), tools, guard, agent.AgentBudgets.Default())
+let res = try loop.Run("You are a helpful assistant.", "Weather in Shanghai?")</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="configurator" class="section" aria-labelledby="cfgTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">交互式代码配置器</div>
+          <h2 id="cfgTitle">Agent 工具调用循环与硬预算配置器</h2>
+          <p>自由切换模型提供者、<code>AgentBudgets</code> 硬上限、RAG/KV 记忆层、默认拒绝 <code>PolicyGuard</code>、流式回调 <code>RunStream</code> 与 <code>McpToolBridge</code>，实时输出基于 <code>agent</code> 0.1.6 真实 API 的可编译 Lin 代码。</p>
+        </div>
+
+        <div class="builder-grid" id="agentConfigurator">
+          <div class="panel">
+            <h3>1. 场景预设与运行参数</h3>
+            <div class="preset-row" role="group" aria-label="配置预设">
+              <button class="preset-btn active" type="button" data-preset="mock">离线 Mock</button>
+              <button class="preset-btn" type="button" data-preset="openai">OpenAI + 流式</button>
+              <button class="preset-btn" type="button" data-preset="mcp">Anthropic + MCP + RAG</button>
+              <button class="preset-btn" type="button" data-preset="rag">Gemini + KV 持久化</button>
+            </div>
+
+            <div class="field-grid">
+              <div class="field">
+                <label for="cfgProvider">模型提供者（ModelProvider）</label>
+                <select id="cfgProvider">
+                  <option value="mock" selected>MockProvider（离线测试）</option>
+                  <option value="openai">LlmProvider.OpenAI（原生 TLS 1.3）</option>
+                  <option value="anthropic">LlmProvider.Anthropic（原生 TLS 1.3）</option>
+                  <option value="gemini">LlmProvider.Gemini（原生 TLS 1.3）</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="cfgMemory">RAG 记忆层</label>
+                <select id="cfgMemory">
+                  <option value="none" selected>无</option>
+                  <option value="rag">RagMemory（纯内存余弦召回）</option>
+                  <option value="kv">KvBackedMemory（kv 持久化）</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field-grid budgets">
+              <div class="field">
+                <label for="cfgMaxSteps">maxSteps</label>
+                <input id="cfgMaxSteps" type="number" min="1" max="64" value="8">
+              </div>
+              <div class="field">
+                <label for="cfgMaxCalls">maxToolCalls</label>
+                <input id="cfgMaxCalls" type="number" min="0" max="128" value="12">
+              </div>
+              <div class="field">
+                <label for="cfgMaxTokens">maxTotalTokens</label>
+                <input id="cfgMaxTokens" type="number" min="512" max="262144" step="512" value="16384">
+              </div>
+            </div>
+
+            <div class="toggle-list">
+              <label class="toggle-item">
+                <input id="cfgTools" type="checkbox" checked>
+                <div>
+                  <strong>ToolRegistry + JSON Schema 参数校验</strong>
+                  <span>预编译 <code>json_schema</code>，按 UTF-8 边界裁剪输出，锁外执行并自动 <code>recover</code> panic。</span>
+                </div>
+              </label>
+              <label class="toggle-item">
+                <input id="cfgGuard" type="checkbox" checked>
+                <div>
+                  <strong>默认拒绝 PolicyGuard（Fail-Closed）</strong>
+                  <span>预编译 <code>expr</code> 字节码规则，覆盖调用前 <code>Check</code> 与调用后 <code>CheckOutput</code>。</span>
+                </div>
+              </label>
+              <label class="toggle-item">
+                <input id="cfgStream" type="checkbox">
+                <div>
+                  <strong>流式输出与实时预算中止（<code>RunStream</code>）</strong>
+                  <span>逐片回调 <code>StreamEvent</code>，超出 <code>tiktoken</code> 或字节上限时立即返回 <code>.BudgetExceeded</code>。</span>
+                </div>
+              </label>
+              <label class="toggle-item">
+                <input id="cfgMcp" type="checkbox">
+                <div>
+                  <strong>MCP 工具桥接（<code>McpToolBridge</code>）</strong>
+                  <span>将 <code>mcp</code> 的 <code>tools/list</code> 与 <code>tools/call</code> 直接桥接进 <code>ToolRegistry</code>。</span>
+                </div>
+              </label>
+            </div>
+
+            <div class="posture-badges" id="cfgPosture" aria-live="polite"></div>
+          </div>
+
+          <div class="code-win">
+            <div class="code-head">
+              <div class="code-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+              <span>agent_loop.lin &middot; agent 0.1.6 实时生成</span>
+              <button class="code-copy" id="cfgCopyBtn" type="button" data-copy-target="cfgCodeOut" data-copy-label>复制</button>
+            </div>
+            <pre class="code-pre"><code id="cfgCodeOut"></code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="section alt" aria-labelledby="featTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">核心能力</div>
+          <h2 id="featTitle">六大纯 Lin 子系统一体化编排</h2>
+          <p>完整构建于 8 个纯 Lin 社区包之上：<code>llm</code>、<code>mcp</code>、<code>vec-index</code>、<code>tiktoken</code>、<code>expr</code>、<code>json-schema</code>、<code>resilience</code> 与 <code>kv</code>。</p>
+        </div>
+
+        <div class="card-grid">
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.5 3 14.5 0 18-3-3.5-3-14.5 0-18Z"/></svg>
+            </div>
+            <h3>多厂商模型抽象与原生 TLS 1.3</h3>
+            <p><code>ModelProvider</code> 统一封装 <code>LlmProvider</code>（基于零 <code>curl</code>、原生 TLS 1.3 的 <code>llm &gt;=0.1.4</code>，内置 <code>OpenAI</code>、<code>Anthropic</code>、<code>Gemini</code> 预设）以及并发安全的离线 <code>MockProvider</code>（支持 <code>PushStreamChunks</code> 流式模拟）。</p>
+            <div class="card-meta">@When(BuildTarget.HAS_NET)</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg class="icon" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7Zm-9 5 9 5 9-5m-9 5v10"/></svg>
+            </div>
+            <h3>工具注册表与 MCP 桥接</h3>
+            <p><code>ToolRegistry</code> 在注册阶段预编译 JSON Schema，调用前校验参数，输出按 UTF-8 边界裁剪，自动 <code>recover</code> panic 且所有回调在锁外执行；<code>McpToolBridge</code> 无缝桥接 MCP 工具清单与调用。</p>
+            <div class="card-meta">Copy-on-Write 工具快照</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg class="icon" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></svg>
+            </div>
+            <h3>默认拒绝的安全护栏</h3>
+            <p><code>PolicyGuard</code> 使用 <code>expr</code> 预编译字节码规则（零动态 <code>eval</code>），支持调用前 <code>Check</code> 与调用后 <code>CheckOutput</code>；规则求值出错或返回非 <code>Bool</code> 一律以 <code>.ToolDenied</code> 拦截。</p>
+            <div class="card-meta">2.0 us &middot; 4 allocs/op</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg class="icon" viewBox="0 0 24 24"><path d="M13 2 3 14h7l-1 8 10-12h-7Z"/></svg>
+            </div>
+            <h3>流式预算中止的 ReAct 循环</h3>
+            <p><code>AgentLoop</code> 强制限制 <code>maxSteps</code>、<code>maxToolCalls</code> 与 <code>maxTotalTokens</code>（<code>tiktoken</code>），内置 <code>resilience</code> 重试退避与三态熔断器，并在流式超预算时立即中止。</p>
+            <div class="card-meta">5 步 Mock 循环 42.7 us</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg class="icon" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></svg>
+            </div>
+            <h3>RAG 记忆与 KV 持久化</h3>
+            <p><code>RagMemory</code> 提供纯内存余弦检索（<code>vec_index.FlatIndex</code>）与 <code>tiktoken</code> 上下文窗口裁剪；可选 <code>KvBackedMemory</code> 通过 <code>kv</code> 持久化文档原文。</p>
+            <div class="card-meta">@When(HAS_FS &amp;&amp; HAS_THREADS)</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg class="icon" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M8.5 7.5 11 15.5M15.5 7.5 13 15.5"/></svg>
+            </div>
+            <h3>条件、并行与 HITL 无环工作流</h3>
+            <p><code>WorkflowGraph</code> 采用扁平 Arena 存储与三色 DFS 环检测（<code>.CycleDetected</code>），支持 <code>expr</code> 条件路由、有界并行扇出（<code>RunParallel</code>）与可序列化人工审批检查点（<code>WorkflowCheckpoint</code>）。</p>
+            <div class="card-meta">maxParallelConcurrency = 32</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="guarantees" class="section" aria-labelledby="safeTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">架构与安全保证</div>
+          <h2 id="safeTitle">面向生产环境的确定性防线</h2>
+          <p>以下所有保证均由 <code>agent</code> 0.1.6 源码原生实施，零 <code>unsafe</code>、零隐式阻塞。</p>
+        </div>
+
+        <div class="card-grid two">
+          <article class="card">
+            <h3>锁外执行外部回调</h3>
+            <p><code>ToolRegistry.Call</code>、<code>AgentLoop</code> 与 <code>WorkflowGraph.Run</code> 均在锁外调用工具函数、模型提供者和工作流节点处理函数，避免队头阻塞与重入死锁。</p>
+          </article>
+          <article class="card">
+            <h3>安全失败关闭（Fail-Closed）</h3>
+            <p>策略规则通过 <code>expr.Compile</code> 一次性预编译；求值异常或返回非 <code>Bool</code> 值时一律拒绝执行并返回 <code>.ToolDenied</code>。</p>
+          </article>
+          <article class="card">
+            <h3>三道硬预算防失控</h3>
+            <p>超步数（<code>maxSteps</code>）、超工具调用次数（<code>maxToolCalls</code>）、超 token 预算（<code>maxTotalTokens</code>）统一终止循环或流式响应并返回 <code>.BudgetExceeded</code>。</p>
+          </article>
+          <article class="card">
+            <h3>跨目标可移植性</h3>
+            <p>核心模块无文件系统与线程依赖；<code>KvBackedMemory</code> 隔离在 <code>@file:When(BuildTarget.HAS_FS &amp;&amp; BuildTarget.HAS_THREADS)</code> 后，<code>LlmProvider.Chat</code> / <code>ChatStream</code> 隔离在 <code>@When(BuildTarget.HAS_NET)</code> 后。</p>
+          </article>
+        </div>
+
+        <div class="callout warn">
+          <strong>已知限制：</strong><code>LlmProvider</code> 委托 <code>lin-community/llm &gt;=0.1.4</code> 发起网络请求（直连 OpenAI、Anthropic 或 Gemini 需提供 API Key）。<code>KvBackedMemory</code> 依赖 <code>BuildTarget.HAS_FS &amp;&amp; BuildTarget.HAS_THREADS</code>。<code>WorkflowGraph</code> 要求拓扑无环（<code>Validate</code> 返回 <code>.CycleDetected</code>），并行扇出受 <code>maxParallelConcurrency</code>（默认 <code>32</code>）限制。
+        </div>
+      </div>
+    </section>
+
+    <section id="benchmarks" class="section alt" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">性能基准测试</div>
+          <h2 id="benchTitle">aarch64-macos + Lin 0.22.0 实测数据</h2>
+          <p>测试命令：<code>lin bench --opt speed --time 100ms --samples 3 .</code>（100% 安全纯 Lin / 零 <code>unsafe</code>，原生 <code>Mutex</code> 并发锁与 Copy-on-Write 工具快照）。</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>基准项</th>
+                <th class="num">0.1.5 基线</th>
+                <th class="num">0.1.6 优化后</th>
+                <th class="num">变化</th>
+                <th class="num">B/op（0.1.5 &rarr; 0.1.6）</th>
+                <th class="num">allocs/op</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>BenchToolValidateAndCall</code></td>
+                <td class="num">2.4 us</td>
+                <td class="num"><strong>2.3 us</strong></td>
+                <td class="num delta-good">-1.8%</td>
+                <td class="num">863 B &rarr; <strong>866 B</strong></td>
+                <td class="num"><strong>8</strong></td>
+              </tr>
+              <tr>
+                <td><code>BenchPolicyGuardEval</code></td>
+                <td class="num">2.1 us</td>
+                <td class="num"><strong>2.0 us</strong></td>
+                <td class="num delta-good">-2.7%</td>
+                <td class="num">772 B &rarr; <strong>770 B</strong></td>
+                <td class="num"><strong>4</strong></td>
+              </tr>
+              <tr>
+                <td><code>BenchRagRecallTop5</code></td>
+                <td class="num">15.5 us</td>
+                <td class="num"><strong>14.5 us</strong></td>
+                <td class="num delta-good">-6.7%</td>
+                <td class="num"><strong>2.2 KB</strong></td>
+                <td class="num"><strong>26</strong></td>
+              </tr>
+              <tr>
+                <td><code>BenchAgentLoop5StepsMock</code></td>
+                <td class="num">47.8 us</td>
+                <td class="num"><strong>42.7 us</strong></td>
+                <td class="num delta-good">-10.7%</td>
+                <td class="num">14.6 KB &rarr; <strong>12.3 KB</strong></td>
+                <td class="num">121 &rarr; <strong>98</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="deepTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">延伸阅读</div>
+          <h2 id="deepTitle">竞品对比与工程实战</h2>
+        </div>
+
+        <div class="link-cards">
+          <a class="link-card" href="../vs/langgraph-pydantic-ai-crewai/">
+            <div>
+              <h3>agent 对比 LangGraph、PydanticAI 与 CrewAI</h3>
+              <p>从原生运行开销、JSON Schema 预编译、默认拒绝安全护栏、硬 token 预算与生态成熟度五个维度客观对比。</p>
+            </div>
+            <span class="link-card-cta">阅读对比文章 &rarr;</span>
+          </a>
+
+          <a class="link-card" href="../guides/tool-use-state-machine/">
+            <div>
+              <h3>实战指南：构建确定性工具调用状态机 Agent</h3>
+              <p>手把手组合 <code>ToolRegistry</code>、<code>PolicyGuard</code>、流式 <code>RunStream</code>、条件工作流图与人工审批检查点。</p>
+            </div>
+            <span class="link-card-cta">阅读实战指南 &rarr;</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <a class="brand" href="#top">
+            <img class="brand-logo" src="../assets/agent.svg" width="26" height="26" alt="">
+            <span class="brand-word">agent</span>
+            <span class="brand-ver">v0.1.6</span>
+          </a>
+          <p style="margin-top:10px;">面向 Lin Programming Language 的纯 Lin AI Agent、RAG、安全护栏与无环工作流图引擎。</p>
+        </div>
+        <div class="footer-col">
+          <h4>文档导航</h4>
+          <ul>
+            <li><a href="../">English Home</a></li>
+            <li><a href="../vs/langgraph-pydantic-ai-crewai/">对比 LangGraph / PydanticAI / CrewAI</a></li>
+            <li><a href="../guides/tool-use-state-machine/">工具状态机实战指南</a></li>
+            <li><a href="../llms.txt">llms.txt（AI 快速参考）</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Lin 森林生态</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove &middot; 标准扩展套件</a></li>
+            <li><a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor &middot; 全栈 Web 框架</a></li>
+            <li><a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn &middot; 自愈加密归档器</a></li>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin &middot; Lin 编译器</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>开源仓库</h4>
+          <ul>
+            <li><a href="https://github.com/lin-community/agent" target="_blank" rel="noopener noreferrer">GitHub &middot; lin-community/agent</a></li>
+            <li><a href="https://linlang-dev.github.io/packages/" target="_blank" rel="noopener noreferrer">Lin 官方包索引</a></li>
+            <li><a href="https://github.com/lin-community/awesome-lin" target="_blank" rel="noopener noreferrer">awesome-lin</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>Apache-2.0 协议 &middot; 纯 Lin (&gt;= 0.22.0) &middot; 零外部 CDN</span>
+        <span>lin-community/agent v0.1.6</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../index.js"></script>
+</body>
+</html>

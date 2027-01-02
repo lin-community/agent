@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Build Deterministic Tool-Use State-Machine Agents · agent 0.1.6 for Lin Programming Language</title>
+  <meta name="description" content="Hands-on guide to building deterministic tool-use agents and human-in-the-loop workflow state machines with agent 0.1.6 for the Lin Programming Language (Lin Lang).">
+  <link rel="canonical" href="https://lin-community.github.io/agent/guides/tool-use-state-machine/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="agent · Lin Programming Language">
+  <meta property="og:title" content="Deterministic Tool-Use State-Machine Agents · agent 0.1.6 for Lin Lang">
+  <meta property="og:description" content="Step-by-step Lin code for ToolRegistry JSON Schema validation, fail-closed PolicyGuard, RunStream mid-stream budget abort, and conditional HITL WorkflowGraph.">
+  <meta property="og:url" content="https://lin-community.github.io/agent/guides/tool-use-state-machine/">
+  <meta property="og:image" content="https://lin-community.github.io/agent/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Deterministic Tool-Use State-Machine Agents · Lin Programming Language">
+  <meta name="twitter:description" content="Practical guide to ReAct tool loops, streaming budget aborts, and HITL approval gates in lin-community/agent 0.1.6.">
+  <meta name="twitter:image" content="https://lin-community.github.io/agent/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Build Deterministic Tool-Use State-Machine Agents with agent 0.1.6",
+    "about": "Tool-calling AI Agent loops and HITL DAG workflows in the Lin Programming Language",
+    "url": "https://lin-community.github.io/agent/guides/tool-use-state-machine/",
+    "isPartOf": {
+      "@type": "SoftwareApplication",
+      "name": "agent",
+      "softwareVersion": "0.1.6",
+      "programmingLanguage": "Lin",
+      "url": "https://lin-community.github.io/agent/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/agent.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/agent.svg" width="30" height="30" alt="">
+        <span class="brand-word">agent</span>
+        <span class="brand-ver">v0.1.6</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/langgraph-pydantic-ai-crewai/">vs Python Agents</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle color theme">
+          <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></svg>
+          <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></svg>
+        </button>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+          <svg class="icon icon-close" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M5 19 19 5"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <article class="container subpage-article">
+      <nav class="subpage-crumb" aria-label="Breadcrumb">
+        <a href="../../">agent</a>
+        <span>/</span>
+        <span>Guides</span>
+      </nav>
+
+      <h1>Build Deterministic Tool-Use State-Machine Agents</h1>
+      <p class="subpage-lead">
+        Production AI agents need strict boundaries: precompiled argument schemas, fail-closed policy enforcement, hard token/step caps, offline testability, and human-in-the-loop checkpoints. This guide walks through all four layers in <code>lin-community/agent</code> 0.1.6.
+      </p>
+
+      <h2>1. Declare Dependencies in <code>lin.toml</code></h2>
+      <p><code>agent</code> 0.1.6 targets Lin <code>&gt;= 0.22.0</code> and depends strictly on pure-Lin packages.</p>
+      <div class="code-win">
+        <div class="code-head">
+          <div class="code-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+          <span>lin.toml</span>
+          <button class="code-copy" type="button" data-copy-target="gToml" data-copy-label>Copy</button>
+        </div>
+        <pre class="code-pre"><code id="gToml">[dependencies]
+"lin-community/agent" = "0.1.6"</code></pre>
+      </div>
+
+      <h2>2. Register Validated Tools &amp; Fail-Closed <code>PolicyGuard</code></h2>
+      <p>
+        <code>ToolRegistry.Register</code> precompiles each tool&apos;s JSON Schema once via <code>json_schema</code>. At dispatch time, <code>ToolRegistry.Call</code> releases its internal mutex before validating arguments, executing the handler inside <code>recover</code>, and clipping output safely on a UTF-8 boundary.
+      </p>
+      <p>
+        Pair it with <code>PolicyGuard</code>, which compiles <code>expr</code> bytecode rules once (zero dynamic <code>eval</code>). Any rule evaluating to <code>true</code>, throwing an evaluation error, or returning a non-<code>Bool</code> value fails closed with <code>.ToolDenied</code>.
+      </p>
+      <div class="code-win">
+        <div class="code-head">
+          <div class="code-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+          <span>react_loop.lin</span>
+          <button class="code-copy" type="button" data-copy-target="gReact" data-copy-label>Copy</button>
+        </div>
+        <pre class="code-pre"><code id="gReact">import agent
+import llm
+
+let tools = agent.ToolRegistry.New()
+_ = try tools.Register(agent.ToolSpec{
+	name: "lookup_weather"
+	description: "Returns weather for a city"
+	schemaJson: "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}"
+	riskLevel: 1
+}, (argsJson: String) => .Ok("Sunny 24C"))
+
+var guard = agent.PolicyGuard.New()
+try guard.AddDenyRule("no_high_risk", "riskLevel &gt;= 3")
+
+let mock = agent.MockProvider.New()
+mock.PushToolCalls("thinking", [llm.ToolCall.Function("c1", "lookup_weather", "{\"city\":\"Shanghai\"}")])
+mock.PushText("It is Sunny 24C in Shanghai.")
+
+let loop = agent.AgentLoop.New(mock.AsProvider(), tools, guard, agent.AgentBudgets.Default())
+let res = try loop.Run("You are a helpful assistant.", "Weather in Shanghai?")</code></pre>
+      </div>
+
+      <h2>3. Stream Live Tokens with Mid-Stream Budget Abort</h2>
+      <p>
+        Switch from <code>loop.Run</code> to <code>loop.RunStream</code> (or <code>loop.RunStreaming</code> when injecting RAG <code>memoryContext</code>) to receive incremental <code>StreamEvent</code> callbacks: <code>.StepStarted</code>, <code>.Token</code>, <code>.ToolCalled</code>, <code>.Completed</code>, and <code>.Error</code>. If a model response exceeds <code>maxTotalTokens</code> or <code>maxOutputBytes</code> mid-stream, <code>agent</code> aborts immediately and emits <code>.Error(.BudgetExceeded)</code>.
+      </p>
+      <div class="code-win">
+        <div class="code-head">
+          <div class="code-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+          <span>streaming.lin</span>
+          <button class="code-copy" type="button" data-copy-target="gStream" data-copy-label>Copy</button>
+        </div>
+        <pre class="code-pre"><code id="gStream">import agent
+
+let res = try loop.RunStream("You are concise.", "Summarize Lin.", (ev: agent.StreamEvent) => {
+	match ev {
+		.Token(delta) => Print(delta)
+		.ToolCalled(name, _) => Println("[tool] " + name)
+		.Completed(steps, calls, tokens) => Println("done steps=" + steps.ToString() + " tokens=" + tokens.ToString())
+		_ => ()
+	}
+})</code></pre>
+      </div>
+
+      <h2>4. Orchestrate Conditional Routing &amp; HITL Approval Gates</h2>
+      <p>
+        When an operation requires deterministic branching, parallel fan-out, or human sign-off, wrap tool-calling steps inside a <code>WorkflowGraph</code>. Every graph is stored in a flat arena and checked by iterative 3-color DFS (<code>Validate</code> returns <code>.CycleDetected</code> on cycles).
+      </p>
+      <ul>
+        <li><strong>Conditional routing:</strong> <code>AddConditionalEdge</code> precompiles an <code>expr</code> predicate evaluated against <code>WorkflowState.values</code>.</li>
+        <li><strong>Human-in-the-loop checkpoints:</strong> <code>AddApprovalGate</code> or <code>PauseForApproval</code> suspends execution, produces a JSON-serializable <code>WorkflowCheckpoint</code> (<code>ToJson</code> / <code>FromJson</code>), and resumes via <code>Resume</code> or <code>ResumeWithDecision</code> (<code>.Approve</code>, <code>.ModifyAndApprove</code>, <code>.Reject</code>).</li>
+        <li><strong>Bounded parallel fan-out:</strong> <code>RunParallel</code> executes branches with isolated state clones up to <code>maxConcurrency</code> (bounded by <code>maxParallelConcurrency</code>, default <code>32</code>) under <code>.FailFast</code> or <code>.CollectErrors</code>.</li>
+      </ul>
+      <div class="code-win">
+        <div class="code-head">
+          <div class="code-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+          <span>workflow_hitl.lin</span>
+          <button class="code-copy" type="button" data-copy-target="gWorkflow" data-copy-label>Copy</button>
+        </div>
+        <pre class="code-pre"><code id="gWorkflow">import agent
+
+var g = agent.WorkflowGraph.New()
+try g.AddNode("draft", (st: agent.WorkflowState) => .Next(st))
+try g.AddApprovalGate("review", "requires manager approval")
+try g.AddConditionalEdge("draft", "risk == \"high\"", "review")
+try g.AddConditionalEdge("draft", "risk != \"high\"", "publish")
+try g.AddNode("publish", (st: agent.WorkflowState) => .Done(st))</code></pre>
+      </div>
+
+      <h2>5. Verify Locally with Race Detection &amp; Benchmarks</h2>
+      <div class="code-win">
+        <div class="code-head">
+          <div class="code-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+          <span>verify.sh</span>
+          <button class="code-copy" type="button" data-copy-target="gVerify" data-copy-label>Copy</button>
+        </div>
+        <pre class="code-pre"><code id="gVerify">lin fetch .
+lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
+lin test --no-cache --race -v .
+lin bench --opt speed --time 100ms --samples 3 .</code></pre>
+      </div>
+
+      <div class="callout">
+        <strong>Compare tradeoffs:</strong> Read <a href="../../vs/langgraph-pydantic-ai-crewai/" style="color:var(--brand);font-weight:700;">agent vs LangGraph, PydanticAI &amp; CrewAI &rarr;</a> or return to the <a href="../../#configurator" style="color:var(--brand);font-weight:700;">interactive configurator</a>.
+      </div>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <a class="brand" href="../../">
+            <img class="brand-logo" src="../../assets/agent.svg" width="26" height="26" alt="">
+            <span class="brand-word">agent</span>
+            <span class="brand-ver">v0.1.6</span>
+          </a>
+          <p style="margin-top:10px;">Pure-Lin AI Agent &amp; DAG Workflow Engine for the Lin Programming Language.</p>
+        </div>
+        <div class="footer-col">
+          <h4>Documentation</h4>
+          <ul>
+            <li><a href="../../">English Home</a></li>
+            <li><a href="../../zh/">中文主页</a></li>
+            <li><a href="../../vs/langgraph-pydantic-ai-crewai/">vs LangGraph / PydanticAI / CrewAI</a></li>
+            <li><a href="../../llms.txt">llms.txt</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Lin Forest Ecosystem</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a></li>
+            <li><a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a></li>
+            <li><a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a></li>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Repository</h4>
+          <ul>
+            <li><a href="https://github.com/lin-community/agent" target="_blank" rel="noopener noreferrer">GitHub &middot; lin-community/agent</a></li>
+            <li><a href="https://linlang-dev.github.io/packages/" target="_blank" rel="noopener noreferrer">Lin Packages</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>Apache-2.0 &middot; Lin Programming Language &gt;= 0.22.0</span>
+        <span>lin-community/agent v0.1.6</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../index.js"></script>
+</body>
+</html>

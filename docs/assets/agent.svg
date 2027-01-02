@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="agent logo">
+  <defs>
+    <linearGradient id="agGrad" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0891b2"/>
+      <stop offset="55%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#0d9488"/>
+    </linearGradient>
+    <linearGradient id="agNode" x1="20" y1="20" x2="44" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e0f9ff"/>
+      <stop offset="100%" stop-color="#67e8f9"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="15" fill="url(#agGrad)"/>
+  <path d="M18 44 L32 18 L46 44" fill="none" stroke="#ffffff" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round" opacity="0.92"/>
+  <path d="M23 36 H41" fill="none" stroke="#67e8f9" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="M32 18 V46" fill="none" stroke="#a5f3fc" stroke-width="2.2" stroke-dasharray="3 4" stroke-linecap="round" opacity="0.8"/>
+  <circle cx="32" cy="18" r="5" fill="#ffffff"/>
+  <circle cx="18" cy="44" r="4.5" fill="url(#agNode)"/>
+  <circle cx="46" cy="44" r="4.5" fill="url(#agNode)"/>
+  <circle cx="32" cy="36" r="3.4" fill="#07131a" stroke="#67e8f9" stroke-width="2.2"/>
+</svg>

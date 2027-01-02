@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>agent vs LangGraph, PydanticAI &amp; CrewAI · Lin Programming Language AI Agents</title>
+  <meta name="description" content="Honest technical comparison of agent 0.1.6 for the Lin Programming Language (Lin Lang) against LangGraph, PydanticAI, and CrewAI across runtime model, policy guards, hard budgets, and DAG workflows.">
+  <link rel="canonical" href="https://lin-community.github.io/agent/vs/langgraph-pydantic-ai-crewai/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="agent · Lin Programming Language">
+  <meta property="og:title" content="agent 0.1.6 vs LangGraph, PydanticAI &amp; CrewAI · Lin Lang">
+  <meta property="og:description" content="Comparing pure-Lin agent 0.1.6 with Python agent frameworks: single-binary execution, fail-closed expr PolicyGuard, hard tiktoken budgets, and acyclic DAG guarantees.">
+  <meta property="og:url" content="https://lin-community.github.io/agent/vs/langgraph-pydantic-ai-crewai/">
+  <meta property="og:image" content="https://lin-community.github.io/agent/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="agent vs LangGraph, PydanticAI &amp; CrewAI · Lin Programming Language">
+  <meta name="twitter:description" content="Honest architectural comparison between lin-community/agent 0.1.6 and Python agent frameworks.">
+  <meta name="twitter:image" content="https://lin-community.github.io/agent/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "agent 0.1.6 vs LangGraph, PydanticAI, and CrewAI",
+    "about": "AI Agent orchestration in the Lin Programming Language",
+    "url": "https://lin-community.github.io/agent/vs/langgraph-pydantic-ai-crewai/",
+    "isPartOf": {
+      "@type": "SoftwareApplication",
+      "name": "agent",
+      "softwareVersion": "0.1.6",
+      "programmingLanguage": "Lin",
+      "url": "https://lin-community.github.io/agent/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/agent.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/agent.svg" width="30" height="30" alt="">
+        <span class="brand-word">agent</span>
+        <span class="brand-ver">v0.1.6</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../guides/tool-use-state-machine/">Tool-Use Guide</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle color theme">
+          <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></svg>
+          <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></svg>
+        </button>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+          <svg class="icon icon-close" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M5 19 19 5"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <article class="container subpage-article">
+      <nav class="subpage-crumb" aria-label="Breadcrumb">
+        <a href="../../">agent</a>
+        <span>/</span>
+        <span>Comparison</span>
+      </nav>
+
+      <h1>agent 0.1.6 vs LangGraph, PydanticAI &amp; CrewAI</h1>
+      <p class="subpage-lead">
+        An honest architectural comparison between <code>lin-community/agent</code> 0.1.6 for the Lin Programming Language and mainstream Python AI agent frameworks. We compare verified design choices and tradeoffs without inventing cross-language benchmark numbers.
+      </p>
+
+      <h2>Side-by-Side Architecture Matrix</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Dimension</th>
+              <th>agent 0.1.6 (Lin Lang)</th>
+              <th>LangGraph (Python)</th>
+              <th>PydanticAI (Python)</th>
+              <th>CrewAI (Python)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Runtime &amp; Deployment</strong></td>
+              <td>Compiled native binary in 100% pure Lin (0 FFI, 0 <code>unsafe</code>), curl-free native TLS 1.3 via <code>llm &gt;=0.1.4</code>.</td>
+              <td>Python interpreter + virtualenv/containers + LangChain runtime stack.</td>
+              <td>Python interpreter + Pydantic v2 (Rust core) + HTTP client stack.</td>
+              <td>Python interpreter + multi-agent orchestration dependencies.</td>
+            </tr>
+            <tr>
+              <td><strong>Tool Argument Validation</strong></td>
+              <td><code>ToolRegistry</code> precompiles JSON Schemas (<code>json_schema</code>), clips UTF-8 output, recovers panics outside locks (2.3 us / 8 allocs).</td>
+              <td>Tool schemas typically built via Pydantic / Python type hints at runtime.</td>
+              <td>First-class Pydantic v2 typed input/output validation and structured retries.</td>
+              <td>Pydantic tool argument schemas with role-assigned tool sets.</td>
+            </tr>
+            <tr>
+              <td><strong>Security Policy Guard</strong></td>
+              <td>Built-in fail-closed <code>PolicyGuard</code> using precompiled <code>expr</code> bytecode (pre-call <code>Check</code> &amp; post-call <code>CheckOutput</code>, 2.0 us, zero dynamic <code>eval</code>).</td>
+              <td>Implemented via custom graph nodes, middleware, or external guardrail libraries.</td>
+              <td>Implemented via validators, dependency checks, or custom hooks.</td>
+              <td>Guardrail callbacks on task outputs.</td>
+            </tr>
+            <tr>
+              <td><strong>Hard Runtime Budgets</strong></td>
+              <td>Built-in <code>AgentBudgets</code> (<code>maxSteps</code>, <code>maxToolCalls</code>, <code>maxTotalTokens</code> via <code>tiktoken</code>) with mid-stream <code>.BudgetExceeded</code> abort.</td>
+              <td>Recursion limits and custom state counters.</td>
+              <td><code>UsageLimits</code> for request and token limits.</td>
+              <td><code>max_iter</code> and rate-limit settings per agent.</td>
+            </tr>
+            <tr>
+              <td><strong>Workflow Topology</strong></td>
+              <td>Flat-arena acyclic <code>WorkflowGraph</code> with 3-color DFS cycle check (<code>.CycleDetected</code>), <code>expr</code> conditional edges, bounded <code>RunParallel</code>, and JSON <code>WorkflowCheckpoint</code> HITL gates.</td>
+              <td>Cyclic and acyclic state graphs with persistence checkpointers and interrupts.</td>
+              <td>Primarily single-agent / typed delegation; pairs with graph libraries for complex DAGs.</td>
+              <td>Role-based multi-agent Crews and event-driven Flows.</td>
+            </tr>
+            <tr>
+              <td><strong>MCP &amp; RAG Integration</strong></td>
+              <td>Built-in <code>McpToolBridge</code> (<code>lin-community/mcp</code>) and <code>RagMemory</code> (<code>vec-index</code> + <code>tiktoken</code>) / optional <code>KvBackedMemory</code>.</td>
+              <td>Rich third-party adapters across LangChain, MCP adapters, and vector DBs.</td>
+              <td>Built-in MCP client support; pairs with external vector stores.</td>
+              <td>Large catalog of Python tool and knowledge-source plugins.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2>Where <code>agent</code> (Lin) Fits Best</h2>
+      <ul>
+        <li><strong>Single-binary services, edge gateways, and CLI agents:</strong> Ship a self-contained compiled binary with native TLS 1.3 and zero Python runtime or C toolchain dependencies.</li>
+        <li><strong>Strict safety and budget enforcement:</strong> Every tool invocation passes through precompiled JSON Schema validation and fail-closed <code>expr</code> bytecode rules (<code>PolicyGuard</code>), while <code>AgentLoop.RunStream</code> aborts mid-stream the instant <code>maxTotalTokens</code> or byte caps are crossed.</li>
+        <li><strong>Deterministic offline testing:</strong> <code>MockProvider</code> supports scripted tool-call turns, streaming chunk playback (<code>PushStreamChunks</code>), and error injection with zero network I/O — verified at <code>42.7 us</code> per 5-step mock loop on <code>aarch64-macos</code>.</li>
+        <li><strong>Lock-free callback discipline:</strong> Tool handlers, model providers, and workflow nodes are guaranteed to execute strictly outside internal locks.</li>
+      </ul>
+
+      <h2>Where Python Frameworks Remain Stronger Today</h2>
+      <ul>
+        <li><strong>Cyclic reflection graphs:</strong> <code>agent</code>&apos;s <code>WorkflowGraph</code> intentionally enforces acyclic DAGs (<code>Validate</code> rejects cycles with <code>.CycleDetected</code>), whereas LangGraph natively supports arbitrary cyclic state machines with durable database checkpointers.</li>
+        <li><strong>Third-party connector breadth:</strong> LangGraph, PydanticAI, and CrewAI benefit from Python&apos;s vast catalog of SaaS integrations, hosted observability platforms, and ML/data-science libraries (PyTorch, NumPy, Hugging Face).</li>
+        <li><strong>Rapid notebook prototyping:</strong> If your team lives in Jupyter notebooks iterating on prompts and custom Python embeddings, Python frameworks minimize friction.</li>
+      </ul>
+
+      <div class="callout">
+        <strong>Next step:</strong> See how <code>ToolRegistry</code>, <code>PolicyGuard</code>, <code>AgentLoop.RunStream</code>, and <code>WorkflowGraph</code> fit together in the <a href="../../guides/tool-use-state-machine/" style="color:var(--brand);font-weight:700;">Deterministic Tool-Use State-Machine Guide &rarr;</a>
+      </div>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <a class="brand" href="../../">
+            <img class="brand-logo" src="../../assets/agent.svg" width="26" height="26" alt="">
+            <span class="brand-word">agent</span>
+            <span class="brand-ver">v0.1.6</span>
+          </a>
+          <p style="margin-top:10px;">Pure-Lin AI Agent &amp; DAG Workflow Engine for the Lin Programming Language.</p>
+        </div>
+        <div class="footer-col">
+          <h4>Documentation</h4>
+          <ul>
+            <li><a href="../../">English Home</a></li>
+            <li><a href="../../zh/">中文主页</a></li>
+            <li><a href="../../guides/tool-use-state-machine/">Tool-Use State Machine Guide</a></li>
+            <li><a href="../../llms.txt">llms.txt</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Lin Forest Ecosystem</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a></li>
+            <li><a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a></li>
+            <li><a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a></li>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Repository</h4>
+          <ul>
+            <li><a href="https://github.com/lin-community/agent" target="_blank" rel="noopener noreferrer">GitHub &middot; lin-community/agent</a></li>
+            <li><a href="https://linlang-dev.github.io/packages/" target="_blank" rel="noopener noreferrer">Lin Packages</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>Apache-2.0 &middot; Lin Programming Language &gt;= 0.22.0</span>
+        <span>lin-community/agent v0.1.6</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../index.js"></script>
+</body>
+</html>

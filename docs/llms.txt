@@ -1,0 +1,93 @@
+# agent 0.1.6 — AI Agent Orchestration Engine for Lin Programming Language
+
+> Pure-Lin AI Agent, RAG, tool-calling, fail-closed policy guard, MCP bridge, and acyclic workflow graph engine (`[pure]`, zero FFI, zero `unsafe`).
+
+- Package: `lin-community/agent` `0.1.6`
+- Minimum Lin version: `>= 0.22.0`
+- License: `Apache-2.0`
+- Repository: `https://github.com/lin-community/agent`
+- Website: `https://lin-community.github.io/agent/`
+- Pure-Lin dependencies: `lin-community/llm >=0.1.4`, `lin-community/mcp >=0.1.0`, `lin-community/vec-index >=0.1.0` (alias `vec_index`), `lin-community/tiktoken >=0.1.0`, `lin-community/expr >=0.1.0`, `lin-community/json-schema >=0.1.0` (alias `json_schema`), `lin-community/resilience >=0.1.0`, `lin-community/kv >=0.1.0`.
+
+## Installation
+
+Add to `lin.toml`:
+
+```toml
+[dependencies]
+"lin-community/agent" = "0.1.6"
+```
+
+## Core Architecture & Modules
+
+1. **Multi-Provider Abstraction & Native TLS 1.3 (`provider.lin`, `provider_net.lin`, `mock_provider.lin`)**
+   - `ModelProvider`: `.FromFn(name, chatFn)`, `.FromStreamFn(name, chatFn, streamFn)`, `.Chat(req)`, `.ChatStream(req, onDelta)`.
+   - `LlmProvider` (`llm >=0.1.4`, curl-free native TLS 1.3): `.OpenAI(apiKey, model)`, `.Anthropic(apiKey, model)`, `.Gemini(apiKey, model) ! AgentError`, `.FromConfig(cfg, model)`, `.WithModel(model)`, `.WithKind(kind)`. `LlmProviderKind`: `OpenAI`, `Anthropic`, `Gemini`. Networked `.Chat`, `.ChatStream`, and `.AsProvider()` are gated behind `@When(BuildTarget.HAS_NET)`.
+   - `MockProvider` (mutex-guarded): `.New()`, `.PushText`, `.PushToolCalls`, `.PushError`, `.PushStreamChunks`, `.PushStreamChunksWithError`, `.AsProvider()`.
+
+2. **Validated Tool Registry & MCP Bridge (`tools.lin`, `mcp_bridge.lin`)**
+   - `ToolSpec`: `{ name, description, schemaJson, riskLevel }`.
+   - `ToolRegistry`: precompiles JSON Schemas via `json_schema`, validates arguments before dispatch, clips outputs on UTF-8 boundaries, recovers handler panics, and executes all callbacks outside internal locks (Copy-on-Write tool snapshots).
+   - `McpToolBridge`: bridges `mcp` `tools/list` and `tools/call` payloads into `ToolRegistry` (`ListToolsRequest`, `ParseToolsList`, `BuildCallToolRequest`, `ExtractToolResultText`, `RegisterSpecs`, `RegisterWithTransport`).
+
+3. **Fail-Closed Policy Guard (`guard.lin`)**
+   - `PolicyGuard`: precompiles `expr` bytecode rules (zero dynamic `eval`).
+   - `.AddDenyRule(var self, name, exprStr)` (pre-call `Check`) and `.AddPostDenyRule(var self, name, exprStr)` (post-call `CheckOutput`).
+   - Fail-closed: evaluation errors or non-`Bool` rule results deny execution with `.ToolDenied`.
+
+4. **Bounded ReAct Agent Loop & Live Streaming (`loop.lin`, `loop_stream.lin`, `errors.lin`)**
+   - `AgentBudgets`: `{ maxSteps: 12, maxToolCalls: 24, maxTotalTokens: 32768, toolTimeoutMs: 15000 }`.
+   - `AgentLoop`: `.New(provider, tools, guard, budgets)`, `.NewWithOptions(provider, tools, guard, budgets, opts)`, `.Run(systemPrompt, userPrompt)`, `.RunWithContext(systemPrompt, userPrompt, memoryContext)`, `.RunStream(systemPrompt, userPrompt, onEvent)`, `.RunStreaming(systemPrompt, userPrompt, memoryContext, onEvent)`.
+   - `StreamEvent`: `.StepStarted(step)`, `.Token(delta)`, `.ToolCalled(name, args)`, `.Completed(steps, calls, tokens)`, `.Error(err)`.
+   - Aborts streaming immediately with `.BudgetExceeded` when token or byte budgets are exceeded; integrates `resilience` retry backoff and circuit breaking.
+
+5. **RAG Memory (`memory.lin`, `memory_kv.lin`)**
+   - `RagMemory`: pure in-memory cosine vector recall (`vec_index.FlatIndex`) with `tiktoken` context-window trimming (`New`, `AddDoc`, `DeleteDoc`, `RecallDocs`, `RecallContext`).
+   - `KvBackedMemory` (`@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)`): persists document text via `kv`.
+
+6. **Conditional, Parallel & HITL Acyclic Workflow Graph (`workflow.lin`, `workflow_types.lin`, `workflow_parallel.lin`)**
+   - `WorkflowGraph`: flat-arena DAG with iterative 3-color DFS cycle detection (`Validate` -> `.CycleDetected`).
+   - Conditional routing via precompiled `expr` predicates: `AddConditionalEdge(from, predicate, to)`.
+   - Bounded parallel fan-out: `RunParallel(ParallelFanOutConfig{ targets, maxConcurrency, errorPolicy }, initialState)` with `ParallelErrorPolicy` (`FailFast` / `CollectErrors`; bounded by `maxParallelConcurrency`, default `32`).
+   - Human-in-the-loop approval gates & serializable checkpoints: `PauseForApproval`, `AddApprovalGate`, `WorkflowCheckpoint.ToJson` / `FromJson`, `Resume`, `ResumeWithDecision` (`ApprovalDecision`: `Approve`, `ModifyAndApprove`, `Reject`).
+
+## Quick Start (Lin)
+
+```lin
+import agent
+import llm
+
+let tools = agent.ToolRegistry.New()
+_ = try tools.Register(agent.ToolSpec{
+	name: "lookup_weather"
+	description: "Returns weather for a city"
+	schemaJson: "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}"
+	riskLevel: 1
+}, (argsJson: String) => .Ok("Sunny 24C"))
+
+var guard = agent.PolicyGuard.New()
+try guard.AddDenyRule("no_high_risk", "riskLevel >= 3")
+
+let mock = agent.MockProvider.New()
+mock.PushToolCalls("thinking", [llm.ToolCall.Function("c1", "lookup_weather", "{\"city\":\"Shanghai\"}")])
+mock.PushText("It is Sunny 24C in Shanghai.")
+
+let loop = agent.AgentLoop.New(mock.AsProvider(), tools, guard, agent.AgentBudgets.Default())
+let res = try loop.Run("You are a helpful assistant.", "Weather in Shanghai?")
+```
+
+## Verified Benchmarks (v0.1.6 on aarch64-macos, Lin 0.22.0)
+
+Measured with `lin bench --opt speed --time 100ms --samples 3 .` (100% safe pure Lin / zero `unsafe`, native `Mutex` locking, Copy-on-Write tool snapshots):
+
+- `BenchToolValidateAndCall`: `2.3 us` (-1.8% vs 0.1.5 `2.4 us`), `866 B/op`, `8 allocs/op`
+- `BenchPolicyGuardEval`: `2.0 us` (-2.7% vs 0.1.5 `2.1 us`), `770 B/op`, `4 allocs/op`
+- `BenchRagRecallTop5`: `14.5 us` (-6.7% vs 0.1.5 `15.5 us`), `2.2 KB/op`, `26 allocs/op`
+- `BenchAgentLoop5StepsMock`: `42.7 us` (-10.7% vs 0.1.5 `47.8 us`), `12.3 KB/op`, `98 allocs/op` (down from `121`)
+
+## Lin Syntax Notes
+
+- Declare mutable handles with `var` when invoking mutating methods (e.g., `var guard = agent.PolicyGuard.New()`, `var g = agent.WorkflowGraph.New()`).
+- Propagate structured `AgentError` results with `try` or match `.Ok(v)` / `.Err(e)`.
+- Struct literals use newline or `;` field separators (`AgentBudgets{ maxSteps: 8; maxToolCalls: 12; maxTotalTokens: 16384 }`).
+- Error kinds: `AgentErrorKind`: `.Provider`, `.ToolNotFound`, `.ToolDenied`, `.ToolArgsInvalid`, `.BudgetExceeded`, `.CycleDetected`, `.ApprovalRequired`, `.Memory`, `.LimitExceeded`.
